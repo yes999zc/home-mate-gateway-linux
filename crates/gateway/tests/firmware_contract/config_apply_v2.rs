@@ -278,6 +278,289 @@ async fn audio_eq_strict_validation_and_post_rebuild_receipt() {
         Some(true)
     );
     assert!(sd.join("audio_eq.json").exists());
+
+    // `curve: "off"` bypass must also apply at the 42ms period boundary and
+    // persist preserved bands to `audio_eq.json`.
+    core.send(&CoreFrame::ConfigApply {
+        device: "dot2-d".into(),
+        core_node_id: "core-1".into(),
+        data_epoch: 1,
+        application_id: "app-eq-off".into(),
+        operation_id: "op-eq-off".into(),
+        desired_revision: 3,
+        block_generation: 3,
+        block: ConfigBlock::AudioEq,
+        schema_version: 1,
+        block_hash: "hash-eq-off".into(),
+        expected_gateway_boot_id: None,
+        expected_state_revision: None,
+        capability_fingerprint: None,
+        values: json!({
+            "curve": "off",
+            "bands": [{ "freq": 1000.0, "gain_db": 4.5, "q": 1.4 }]
+        }),
+    })
+    .await;
+    let off = core
+        .until(|f| matches!(f, GatewayFrame::ConfigReceipt { operation_id, .. } if operation_id == "op-eq-off"))
+        .await;
+    let GatewayFrame::ConfigReceipt {
+        status: off_status,
+        active_values: off_values,
+        evidence: off_evidence,
+        ..
+    } = off
+    else {
+        unreachable!();
+    };
+    assert_eq!(off_status, ConfigReceiptStatus::Active);
+    assert_eq!(
+        off_evidence
+            .as_ref()
+            .and_then(|e| e["applied_at_period_boundary"].as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        off_values.as_ref().and_then(|v| v["curve"].as_str()),
+        Some("off")
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sd.join("audio_eq.json")).unwrap()).unwrap();
+    assert_eq!(persisted["curve"], json!("off"));
+    assert_eq!(persisted["bands"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn audio_eq_off_bypasses_playback_dsp_and_survives_cold_boot_reload() {
+    use home_mate_device_gateway::protocol::EqBand;
+    use std::time::Duration;
+
+    // 48 kHz alternating ±8000 test WAV (4096 samples = 2 full periods).
+    // Capture the exact flat reference PCM from `--loudness off` (`loudness: false`)
+    // at volume 0.5 (level 64), then verify `Curve::Off` with `loudness: true`
+    // produces bit-identical output across:
+    //   1. `ConfigApply(AudioEq { curve: "off", bands: [...] })`
+    //   2. legacy `CoreFrame::AudioEq { curve: "off", bands: [...] }` (`north.rs`)
+    //   3. cold-boot reload from persisted `audio_eq.json` (`role.rs`) before any Core EQ frame.
+    let wav = wav_48k(4096, 8000);
+    let sd_ref = state_dir("cfgv2-eq-off-ref");
+    let flat_reference: Vec<i16> = {
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (hw, _btn) = FakeHardware::new(probes.clone());
+        let (core, port) = spawn_fake_core().await;
+        let cfg = FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port}"),
+            state_dir: sd_ref,
+            loudness: false,
+            ..Default::default()
+        };
+        spawn_firmware(cfg, Arc::new(hw));
+        handshake_v2(&core).await;
+        core.send(&CoreFrame::VolumeSet {
+            task_id: "vol-ref".into(),
+            device: "dot2-d".into(),
+            value: 0.5,
+            unit: "linear".into(),
+        })
+        .await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::VolumeReceipt { task_id, .. } if task_id == "vol-ref"))
+            .await;
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("play-ref", &wav, None)).await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "play-ref"))
+            .await;
+        let out: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        out
+    };
+    assert!(
+        flat_reference.len() >= 4000,
+        "reference flat playback must contain full non-zero waveform"
+    );
+
+    let sd = state_dir("cfgv2-eq-off-pcm");
+
+    // --- Boot 1: live switch active -> ConfigApply(off) -> legacy AudioEq(echomuse) -> legacy AudioEq(off) ---
+    {
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (hw, _btn) = FakeHardware::new(probes.clone());
+        let (core, port) = spawn_fake_core().await;
+        let cfg = FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port}"),
+            state_dir: sd.clone(),
+            loudness: true,
+            ..Default::default()
+        };
+        spawn_firmware(cfg, Arc::new(hw));
+        handshake_v2(&core).await;
+
+        core.send(&CoreFrame::VolumeSet {
+            task_id: "vol-off-1".into(),
+            device: "dot2-d".into(),
+            value: 0.5,
+            unit: "linear".into(),
+        })
+        .await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::VolumeReceipt { task_id, .. } if task_id == "vol-off-1"))
+            .await;
+
+        // 1. Apply `curve: "off"` with hot preserved bands via ConfigApply(AudioEq).
+        core.send(&CoreFrame::ConfigApply {
+            device: "dot2-d".into(),
+            core_node_id: "core-1".into(),
+            data_epoch: 1,
+            application_id: "app-off-pcm".into(),
+            operation_id: "op-off-pcm".into(),
+            desired_revision: 1,
+            block_generation: 1,
+            block: ConfigBlock::AudioEq,
+            schema_version: 1,
+            block_hash: "hash-off-pcm".into(),
+            expected_gateway_boot_id: None,
+            expected_state_revision: None,
+            capability_fingerprint: None,
+            values: json!({
+                "curve": "off",
+                "bands": [{ "freq": 1000.0, "gain_db": 12.0, "q": 1.4 }]
+            }),
+        })
+        .await;
+        let rec = core
+            .until(|f| matches!(f, GatewayFrame::ConfigReceipt { operation_id, .. } if operation_id == "op-off-pcm"))
+            .await;
+        assert!(matches!(
+            rec,
+            GatewayFrame::ConfigReceipt {
+                status: ConfigReceiptStatus::Active,
+                ..
+            }
+        ));
+
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("play-off-v2", &wav, None)).await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "play-off-v2"))
+            .await;
+        let off_samples: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        assert_eq!(
+            off_samples, flat_reference,
+            "ConfigApply(AudioEq curve=off) must match `--loudness off` bit-for-bit"
+        );
+
+        // 2. Switch to legacy `CoreFrame::AudioEq { curve: "echomuse" }` and verify DSP runs
+        //    (EchoMuse voicing/limiter shapes and delays samples away from flat reference).
+        core.send(&CoreFrame::AudioEq {
+            device: "dot2-d".into(),
+            curve: "echomuse".into(),
+            bands: vec![EqBand {
+                freq: 1000.0,
+                gain_db: 12.0,
+                q: 1.4,
+            }],
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("play-em-legacy", &wav, None)).await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "play-em-legacy"))
+            .await;
+        let em_samples: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        assert_ne!(
+            em_samples, flat_reference,
+            "EchoMuse curve must actively process audio (not equal flat bypass)"
+        );
+
+        // 3. Switch back via legacy `CoreFrame::AudioEq { curve: "off" }` (`north.rs` path)
+        //    and confirm exact bit-for-bit passthrough returns.
+        core.send(&CoreFrame::AudioEq {
+            device: "dot2-d".into(),
+            curve: "off".into(),
+            bands: vec![EqBand {
+                freq: 1000.0,
+                gain_db: 12.0,
+                q: 1.4,
+            }],
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("play-off-legacy", &wav, None)).await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "play-off-legacy"))
+            .await;
+        let legacy_off_samples: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        assert_eq!(
+            legacy_off_samples, flat_reference,
+            "legacy CoreFrame::AudioEq(off) must match `--loudness off` bit-for-bit"
+        );
+    }
+
+    // --- Boot 2: cold-boot reload from persisted `audio_eq.json` (`curve: "off"`) ---
+    // No ConfigApply or AudioEq frame is sent on this boot; `role.rs` startup load
+    // (`eq_rev = 1`) must rebuild playback_thread to `Curve::Off` before first audio.
+    {
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (hw, _btn) = FakeHardware::new(probes.clone());
+        let (core, port) = spawn_fake_core().await;
+        let cfg = FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port}"),
+            state_dir: sd.clone(),
+            loudness: true,
+            ..Default::default()
+        };
+        spawn_firmware(cfg, Arc::new(hw));
+        handshake_v2(&core).await;
+
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("play-cold-boot-off", &wav, None))
+            .await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "play-cold-boot-off"))
+            .await;
+        let cold_samples: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        assert_eq!(
+            cold_samples, flat_reference,
+            "cold-boot audio_eq.json(off) must match `--loudness off` bit-for-bit before any Core EQ frame"
+        );
+    }
 }
 
 #[tokio::test]

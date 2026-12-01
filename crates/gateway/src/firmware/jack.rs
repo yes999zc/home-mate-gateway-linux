@@ -56,10 +56,15 @@ pub fn parse_state(raw: &str) -> Option<bool> {
     }
 }
 
+pub fn read_state_from(path: &std::path::Path) -> Option<bool> {
+    let mut buf = [0u8; 32];
+    let n = super::no_statx::read_small_to_buf(path, &mut buf).ok()?;
+    let s = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_state(s)
+}
+
 pub fn read_state() -> Option<bool> {
-    std::fs::read_to_string(H2W_STATE)
-        .ok()
-        .and_then(|s| parse_state(&s))
+    read_state_from(std::path::Path::new(H2W_STATE))
 }
 
 /// The three controls and their values for a state (unit-tested table).
@@ -168,5 +173,18 @@ mod tests {
         assert_eq!(int[0], (SPEAKER_AMP, &["On"][..]));
         assert_eq!(int[1], (HP_GAIN, &["6", "6"][..]));
         assert_eq!(int[2], (DAC_MUX, &["Off"][..]));
+    }
+
+    #[test]
+    fn read_state_from_parses_file_without_statx() {
+        let path = std::env::temp_dir().join(format!("hm-jack-state-{}", std::process::id()));
+        std::fs::write(&path, b"0\n").unwrap();
+        assert_eq!(read_state_from(&path), Some(false));
+        std::fs::write(&path, b"2\n").unwrap();
+        assert_eq!(read_state_from(&path), Some(true));
+        std::fs::write(&path, b"invalid\n").unwrap();
+        assert_eq!(read_state_from(&path), None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_state_from(&path), None);
     }
 }

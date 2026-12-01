@@ -489,6 +489,7 @@ impl Role {
                     "official" => loudness::Curve::Official,
                     "echomuse" => loudness::Curve::EchoMuse,
                     "custom" => loudness::Curve::Custom,
+                    "off" => loudness::Curve::Off,
                     _ => loudness::Curve::Rui,
                 };
                 let bands: Vec<loudness::CustomBand> = bands
@@ -824,7 +825,7 @@ impl Role {
                     if let Err(e) = kws::write_tuning(&dir, tuning) {
                         fwlog!("[kws] tuning install failed (failing closed): {e}");
                         let bak = dir.join("kw.txt.bak");
-                        if bak.exists() {
+                        if no_statx::path_exists(&bak) {
                             let _ = std::fs::rename(&bak, dir.join("kw.txt"));
                         }
                         accepted = false;

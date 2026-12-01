@@ -106,7 +106,7 @@ impl ConfigJournal {
     /// records and high-water marks, while clearing `active_hash`/`active_values`
     /// until the real consumer reloads and reports.
     pub fn load(state_dir: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(state_dir.join(JOURNAL_FILE)) else {
+        let Ok(raw) = super::no_statx::read_to_string(&state_dir.join(JOURNAL_FILE)) else {
             return Self::default();
         };
         let mut journal: Self = serde_json::from_str(&raw).unwrap_or_default();
@@ -124,7 +124,7 @@ impl ConfigJournal {
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(state_dir)
+        super::no_statx::create_dir_all(state_dir)
             .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
         let body =
             serde_json::to_string(self).map_err(|e| format!("serialize config_journal: {e}"))?;
@@ -319,12 +319,12 @@ pub struct SavedAudioEq {
 }
 
 pub fn load_audio_eq(state_dir: &Path) -> Option<SavedAudioEq> {
-    let raw = std::fs::read_to_string(state_dir.join(AUDIO_EQ_FILE)).ok()?;
+    let raw = super::no_statx::read_to_string(&state_dir.join(AUDIO_EQ_FILE)).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 pub fn save_audio_eq(state_dir: &Path, doc: &SavedAudioEq) -> Result<(), String> {
-    std::fs::create_dir_all(state_dir)
+    super::no_statx::create_dir_all(state_dir)
         .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
     let body = serde_json::to_string(doc).map_err(|e| format!("serialize audio_eq: {e}"))?;
     let target = state_dir.join(AUDIO_EQ_FILE);
@@ -343,12 +343,12 @@ pub struct SavedAcoustics {
 }
 
 pub fn load_acoustics(state_dir: &Path) -> Option<SavedAcoustics> {
-    let raw = std::fs::read_to_string(state_dir.join(ACOUSTICS_FILE)).ok()?;
+    let raw = super::no_statx::read_to_string(&state_dir.join(ACOUSTICS_FILE)).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 pub fn save_acoustics(state_dir: &Path, doc: &SavedAcoustics) -> Result<(), String> {
-    std::fs::create_dir_all(state_dir)
+    super::no_statx::create_dir_all(state_dir)
         .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
     let body = serde_json::to_string(doc).map_err(|e| format!("serialize acoustics: {e}"))?;
     let target = state_dir.join(ACOUSTICS_FILE);
@@ -387,6 +387,7 @@ pub fn validate_audio_eq(values: &serde_json::Value) -> Result<ValidatedAudioEq,
         "official" => loudness::Curve::Official,
         "echomuse" => loudness::Curve::EchoMuse,
         "custom" => loudness::Curve::Custom,
+        "off" => loudness::Curve::Off,
         other => {
             errors.push(format!("unsupported audio_eq curve '{other}'"));
             loudness::Curve::Rui
@@ -789,11 +790,11 @@ pub fn capability_fingerprint(capabilities: &[String]) -> String {
 
 pub fn kws_model_token_hashes(kws_dir: &Path) -> (Option<String>, Option<String>) {
     let model_dir = kws_dir.join("model");
-    let token_hash = std::fs::read(model_dir.join("tokens.txt"))
+    let token_hash = super::no_statx::read_bytes(&model_dir.join("tokens.txt"))
         .ok()
         .map(|b| super::fnv1a_hex(&b));
-    let model_bytes = std::fs::read(model_dir.join("encoder.onnx"))
-        .or_else(|_| std::fs::read(model_dir.join("model.onnx")))
+    let model_bytes = super::no_statx::read_bytes(&model_dir.join("encoder.onnx"))
+        .or_else(|_| super::no_statx::read_bytes(&model_dir.join("model.onnx")))
         .ok()
         .or_else(|| {
             let mut candidates: Vec<String> = std::fs::read_dir(&model_dir)
@@ -805,7 +806,7 @@ pub fn kws_model_token_hashes(kws_dir: &Path) -> (Option<String>, Option<String>
             candidates.sort();
             candidates
                 .into_iter()
-                .find_map(|name| std::fs::read(model_dir.join(name)).ok())
+                .find_map(|name| super::no_statx::read_bytes(&model_dir.join(name)).ok())
         });
     let model_hash = model_bytes.map(|b| super::fnv1a_hex(&b));
     (model_hash, token_hash)
@@ -845,6 +846,49 @@ mod tests {
             "bands": []
         }))
         .is_err());
+    }
+
+    #[test]
+    fn audio_eq_accepts_off_curve_and_persists_preserved_bands() {
+        let empty = validate_audio_eq(&json!({
+            "curve": "off",
+            "bands": []
+        }))
+        .expect("curve=off with empty bands must validate");
+        assert_eq!(empty.curve, loudness::Curve::Off);
+        assert_eq!(empty.curve_name, "off");
+        assert!(empty.bands.is_empty());
+
+        let preserved = validate_audio_eq(&json!({
+            "curve": "off",
+            "bands": [
+                { "freq": 125.0, "gain_db": -4.5, "q": 1.4 },
+                { "freq": 4000.0, "gain_db": 4.0, "q": 1.4 }
+            ]
+        }))
+        .expect("curve=off with preserved valid bands must validate");
+        assert_eq!(preserved.curve, loudness::Curve::Off);
+        assert_eq!(preserved.raw_bands.len(), 2);
+        assert_eq!(preserved.normalized["curve"], json!("off"));
+        assert_eq!(preserved.normalized["bands"].as_array().unwrap().len(), 2);
+
+        // Band bounds are still strictly enforced even when curve is off.
+        assert!(validate_audio_eq(&json!({
+            "curve": "off",
+            "bands": [{ "freq": 5.0, "gain_db": 0.0, "q": 1.0 }]
+        }))
+        .is_err());
+
+        let dir = std::env::temp_dir().join(format!("hm-cj-eq-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved = SavedAudioEq {
+            curve: preserved.curve_name.clone(),
+            bands: preserved.raw_bands.clone(),
+        };
+        save_audio_eq(&dir, &saved).unwrap();
+        let reloaded = load_audio_eq(&dir).expect("audio_eq.json must reload");
+        assert_eq!(reloaded, saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

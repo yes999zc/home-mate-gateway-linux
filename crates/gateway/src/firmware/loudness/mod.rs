@@ -113,6 +113,10 @@ pub enum Curve {
     /// copied verbatim so the two projects can be compared and tuned
     /// together (device/pkg/board/voicing.go `biscuitVoicing`).
     EchoMuse,
+    /// Bypass all output audio processing (voicing, EQ, MBCL/compressors, and
+    /// limiter) for bit-exact original-sound passthrough (identical to
+    /// `--loudness off`, switchable at runtime via `audio_eq`).
+    Off,
 }
 
 /// One peaking band of a user curve: centre, gain and Q. `freq` is clamped
@@ -175,29 +179,34 @@ pub struct Loudness {
     limiter: Limiter,
 }
 
-/// Resolve the loudness chain: explicit value (CLI) > env seam > default.
-/// Split out so the boot log can print the SAME decision the audio thread
-/// made instead of re-deriving it.
-pub fn resolve_chain(curve: Option<Curve>, mbcl: Option<bool>) -> (Curve, bool) {
-    let curve = curve.unwrap_or_else(
-        || match std::env::var("HM_LOUDNESS_CURVE").ok().as_deref() {
-            Some("official") => Curve::Official,
-            _ => Curve::Rui,
-        },
-    );
-    let mbcl = mbcl.unwrap_or_else(|| {
-        matches!(
-            std::env::var("HM_LOUDNESS_MBCL").ok().as_deref(),
-            Some("on") | Some("1")
-        )
+fn resolve_chain_with_env(
+    curve: Option<Curve>,
+    mbcl: Option<bool>,
+    env_curve: Option<&str>,
+    env_mbcl: Option<&str>,
+) -> (Curve, bool) {
+    let curve = curve.unwrap_or(match env_curve {
+        Some("official") => Curve::Official,
+        Some("off") => Curve::Off,
+        _ => Curve::Rui,
     });
+    let mbcl = mbcl.unwrap_or(matches!(env_mbcl, Some("on") | Some("1")));
     // The MBCL only exists with the official curve (stock chain).
     (curve, mbcl && curve == Curve::Official)
 }
 
+/// Resolve the loudness chain: explicit value (CLI) > env seam > default.
+/// Split out so the boot log can print the SAME decision the audio thread
+/// made instead of re-deriving it.
+pub fn resolve_chain(curve: Option<Curve>, mbcl: Option<bool>) -> (Curve, bool) {
+    let env_curve = std::env::var("HM_LOUDNESS_CURVE").ok();
+    let env_mbcl = std::env::var("HM_LOUDNESS_MBCL").ok();
+    resolve_chain_with_env(curve, mbcl, env_curve.as_deref(), env_mbcl.as_deref())
+}
+
 impl Loudness {
     /// Production constructor: the curve comes from `HM_LOUDNESS_CURVE`
-    /// (`official` | `rui`), default RUI. The env seam keeps the A/B a
+    /// (`official` | `rui` | `off`), default RUI. The env seam keeps the A/B a
     /// supervisor-line change instead of a rebuild, and keeps the default
     /// behaviour byte-identical to the shipped RUI stage.
     pub fn new(enabled: bool) -> Loudness {
@@ -217,6 +226,9 @@ impl Loudness {
     ) -> Loudness {
         let (curve, mbcl) = resolve_chain(curve, mbcl);
         let mut l = Self::new_with_chain(enabled, curve, mbcl);
+        if !enabled || curve == Curve::Off {
+            return l;
+        }
         if curve == Curve::EchoMuse {
             l.em = Some(EchoChain::new(bands));
         } else {
@@ -301,7 +313,7 @@ impl Loudness {
 
     /// Volume level changed → rebuild the tier filters if the tier moved.
     pub fn set_level(&mut self, level: u64) {
-        if !self.enabled {
+        if !self.enabled || self.curve == Curve::Off {
             return;
         }
         if tier_for_level(level) == tier_for_level(self.level) && self.level != u64::MAX {
@@ -360,6 +372,9 @@ impl Loudness {
 
     /// Whether the delay line still holds samples of a finished run.
     pub fn pending(&self) -> usize {
+        if !self.enabled || self.curve == Curve::Off {
+            return 0;
+        }
         if let Some(em) = self.em.as_ref() {
             return em.pending();
         }
@@ -371,7 +386,7 @@ impl Loudness {
 
     /// Process one mixed mono block in place (f32, nominal ±1).
     pub fn process(&mut self, x: &mut [f32]) {
-        if !self.enabled {
+        if !self.enabled || self.curve == Curve::Off {
             return;
         }
         if let Some(em) = self.em.as_mut() {
@@ -854,5 +869,87 @@ mod tests {
         l.process(&mut x);
         let tail = rms_db(&x[x.len() - 4800..]);
         assert!(tail < -30.0, "DC tail {tail} dB — high-pass not working");
+    }
+
+    /// `Curve::Off` is a bit-exact passthrough: even with hot >1.0 input and
+    /// preserved user EQ bands, not a single sample changes, `pending() == 0`,
+    /// `set_level()` is a no-op, and no filter/chain allocations happen.
+    #[test]
+    fn curve_off_is_bit_exact_passthrough() {
+        let bands = [
+            CustomBand {
+                freq: 175.0,
+                gain_db: -6.0,
+                q: 0.6,
+            },
+            CustomBand {
+                freq: 3500.0,
+                gain_db: 12.0,
+                q: 1.2,
+            },
+        ];
+        let mut off = Loudness::from_config(true, Some(Curve::Off), Some(true), &bands);
+        assert_eq!(off.curve(), Curve::Off);
+        assert!(!off.mbcl_enabled());
+        assert!(off.em.is_none());
+        assert!(off.user.is_empty());
+        assert!(off.custom.is_empty());
+        assert!(off.official.is_empty());
+        assert_eq!(off.pending(), 0);
+
+        let level_before = off.level;
+        off.set_level(127);
+        assert_eq!(
+            off.level, level_before,
+            "set_level must be a no-op for Curve::Off"
+        );
+        off.set_bass_scale(0.5);
+        assert_eq!(
+            off.level,
+            u64::MAX,
+            "set_bass_scale must not rebuild filters for Curve::Off"
+        );
+
+        let mut hot = sine_blocks(200.0, 0.25);
+        for v in hot.iter_mut() {
+            *v *= 6.0; // >1.0 peak — limiter would clip if it ran
+        }
+        hot.extend_from_slice(&[0.0, -0.0, 1.5, -2.25, 0.99999]);
+        let orig = hot.clone();
+
+        off.process(&mut hot);
+        assert_eq!(off.pending(), 0);
+        assert!(
+            hot.iter()
+                .zip(&orig)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "Curve::Off modified output samples"
+        );
+
+        // Byte-identical to `--loudness off` (`enabled = false`).
+        let mut disabled = Loudness::from_config(false, Some(Curve::EchoMuse), Some(false), &bands);
+        assert!(disabled.em.is_none());
+        assert!(disabled.user.is_empty());
+        let mut hot_disabled = orig.clone();
+        disabled.process(&mut hot_disabled);
+        assert_eq!(disabled.pending(), 0);
+        assert!(
+            hot_disabled
+                .iter()
+                .zip(&hot)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "Curve::Off must be byte-identical to enabled=false"
+        );
+
+        // `HM_LOUDNESS_CURVE=off` resolves to `(Curve::Off, false)` even when
+        // MBCL is requested, and explicit CLI curve wins over env.
+        assert_eq!(
+            resolve_chain_with_env(None, Some(true), Some("off"), Some("on")),
+            (Curve::Off, false)
+        );
+        assert_eq!(
+            resolve_chain_with_env(Some(Curve::Off), None, Some("official"), Some("on")),
+            (Curve::Off, false)
+        );
     }
 }

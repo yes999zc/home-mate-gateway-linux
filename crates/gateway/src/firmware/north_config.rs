@@ -739,7 +739,7 @@ impl Role {
                 let tuning = v.threshold.zip(v.score);
                 if let Err(e) = kws::write_tuning(&kws_dir, tuning) {
                     let bak = kws_dir.join("kw.txt.bak");
-                    if bak.exists() {
+                    if no_statx::path_exists(&bak) {
                         let _ = std::fs::rename(&bak, kws_dir.join("kw.txt"));
                     }
                     let r = make_receipt(

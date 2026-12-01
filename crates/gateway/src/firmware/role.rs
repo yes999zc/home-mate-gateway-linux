@@ -457,6 +457,7 @@ impl Firmware {
                     "official" => loudness::Curve::Official,
                     "echomuse" => loudness::Curve::EchoMuse,
                     "custom" => loudness::Curve::Custom,
+                    "off" => loudness::Curve::Off,
                     _ => loudness::Curve::Rui,
                 };
                 let bands = eq
@@ -668,6 +669,7 @@ impl Firmware {
                         loudness::Curve::Custom => "custom",
                         loudness::Curve::EchoMuse => "echomuse",
                         loudness::Curve::Rui => "rui",
+                        loudness::Curve::Off => "off",
                     },
                     mbcl,
                     eq_bands.len(),
@@ -982,7 +984,7 @@ impl Firmware {
                 // ${state_dir}/fault-inject file is the ON-DEVICE form and is
                 // removed as it is read, so the supervisor's restart cannot
                 // re-inject — the next boot is the recovery half of the test.
-                let inject_ms = std::fs::read_to_string(role2.cfg.state_dir.join("fault-inject"))
+                let inject_ms = no_statx::read_to_string(&role2.cfg.state_dir.join("fault-inject"))
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .inspect(|&v| {

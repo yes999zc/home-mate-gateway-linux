@@ -711,13 +711,14 @@ pub(super) fn playback_thread(
         // while a live stream waits for its next chunk, and resetting there
         // dropped the delay line in the middle of a sentence (audible as a
         // hole/step whenever the ladder is enabled).
-        if loudness.pending() > 0
-            && voice.pending.is_empty()
-            && music.pending.is_empty()
-            && !voice.live
-            && !music.live
-        {
-            loudness.reset_stream();
+        if !voice.live && !music.live && voice.pending.is_empty() && music.pending.is_empty() {
+            if loudness.pending() > 0 {
+                loudness.reset_stream();
+            }
+            // Close `/run/hm-loop/write.pcm` as soon as playback finishes so
+            // unlinking it in `LoopbackProbeGuard::drop` reclaims tmpfs pages
+            // immediately instead of pinning an unlinked inode until the next play.
+            probe = None;
         }
 
         // Channel-live truth (D/T5): the barge-in detector arms on the

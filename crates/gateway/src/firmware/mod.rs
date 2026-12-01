@@ -47,6 +47,7 @@ pub mod lx06;
 mod lx06_vendor;
 pub mod mixer;
 pub mod nearend;
+pub mod no_statx;
 mod north;
 mod north_config;
 mod north_link;
@@ -463,7 +464,7 @@ pub fn resolve_production_device_id(
         return Ok(trimmed.to_string());
     }
     let id_path = state_dir.join("device-id");
-    match std::fs::read_to_string(&id_path) {
+    match no_statx::read_to_string(&id_path) {
         Ok(contents) => {
             let trimmed = contents.trim();
             if trimmed.is_empty() {
@@ -507,7 +508,7 @@ pub enum ButtonEvent {
 /// between platforms; the label keeps the console honest about which form
 /// answered hello.
 pub fn os_flavor() -> &'static str {
-    match std::fs::read_to_string("/etc/os-release") {
+    match no_statx::read_to_string(std::path::Path::new("/etc/os-release")) {
         Ok(s) if s.lines().any(|l| l.trim() == "ID=emos") => "(emos)",
         _ => "(direct)",
     }

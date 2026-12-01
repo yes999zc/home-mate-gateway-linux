@@ -100,11 +100,11 @@
 # 1. 在 NAS / 服务器部署标准全量版 Docker hm-core（开启 HM_GATEWAY_ALLOW_LAN=1，并在 :8930 配对令牌）
 git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
 
-# 2. 免编译下载 v0.0.56 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
+# 2. 免编译下载 v0.0.57 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.56/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -121,11 +121,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 仅作无 NAS 场景的实验参考：跳过本地 `hm-kws`，在本机运行 **`hm-core --slim`（`HM_VOICE_EVENTS=0`）+ `hm-gateway` + `:8930` 控制台**（`/data` 需 ≥ `5.5 MiB` 空闲）。由于 `/tmp` 是内存盘且原厂小爱后仅剩 ~51 MiB 可用，128 MB 真机极易出现内存吃紧、load 过高和唤醒困难，**不建议当作日常主力方案**：
 
 ```bash
-# 1. 免编译下载 v0.0.56 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
+# 1. 免编译下载 v0.0.57 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.56/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz

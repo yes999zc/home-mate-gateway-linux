@@ -81,6 +81,66 @@ fn publish_before_kws<F: FnOnce()>(
 const EPIPE_IMMEDIATE_RETRIES: u32 = 3;
 const EPIPE_BACKOFF_MS: u64 = 15;
 const EPIPE_LOG_INTERVAL_MS: u64 = 1_000;
+const DEALIAS_ACTIVE_LOG_INTERVAL_MS: u64 = 30_000;
+const DEALIAS_IDLE_HEARTBEAT_MS: u64 = 30 * 60 * 1_000;
+
+/// Rate-limiter & transition tracker for `[aec] dealias` log lines.
+///
+/// Emits:
+/// - Once immediately on startup (so `tools/erle_run.py` and
+///   `tools/stability_log.py` always find a live lock line right after boot);
+/// - Immediately on lock transitions (`locked`, `ever_locked`, `relocks`,
+///   `losses`) — NOT on `backoffs`, which can tick continuously when unlocked
+///   with non-zero ch8 idle noise;
+/// - When a playback burst ends (`play_any`: `true -> false`) if
+///   `degraded_blocks` or `backoffs` grew since the last emitted line;
+/// - Every 30 s while playback (`play_any`) is active;
+/// - Once every 30 min as a quiet idle heartbeat (stopping 2,880/day idle
+///   spam on `/run/hm-direct.log`).
+#[derive(Default, Debug)]
+pub(super) struct DealiasLogTracker {
+    last_stats: Option<aec::dealias::Stats>,
+    last_degraded: u64,
+    last_log_ms: u64,
+    was_playing: bool,
+}
+
+impl DealiasLogTracker {
+    pub(super) fn should_log(
+        &mut self,
+        st: aec::dealias::Stats,
+        degraded_blocks: u64,
+        play_any: bool,
+        now_ms: u64,
+    ) -> bool {
+        let emit = match self.last_stats {
+            None => true,
+            Some(prev) => {
+                let lock_state_changed = st.locked != prev.locked
+                    || st.ever_locked != prev.ever_locked
+                    || st.relocks != prev.relocks
+                    || st.losses != prev.losses;
+                let play_ended_with_changes = self.was_playing
+                    && !play_any
+                    && (degraded_blocks != self.last_degraded || st.backoffs != prev.backoffs);
+                let elapsed = now_ms.saturating_sub(self.last_log_ms);
+                let interval = if play_any {
+                    DEALIAS_ACTIVE_LOG_INTERVAL_MS
+                } else {
+                    DEALIAS_IDLE_HEARTBEAT_MS
+                };
+                lock_state_changed || play_ended_with_changes || elapsed >= interval
+            }
+        };
+        self.was_playing = play_any;
+        if emit {
+            self.last_stats = Some(st);
+            self.last_degraded = degraded_blocks;
+            self.last_log_ms = now_ms;
+        }
+        emit
+    }
+}
 
 /// Returns `true` if `err` is an ALSA overrun (`EPIPE`) or suspended stream (`ESTRPIPE`),
 /// for which `alsa::readi` already called `prepare_and_start()`.
@@ -171,12 +231,12 @@ pub(super) fn capture_thread(
     } else {
         None
     };
-    let mut stats_at = std::time::Instant::now();
+    let mut dealias_log = DealiasLogTracker::default();
     let mut probe_epoch = 0u64;
-    // R1 self-hearing: count 80 ms blocks with at least one degraded 20 ms
-    // reference frame. This is the honest "reference was not fully locked"
-    // signal the detector consumes (the old code sampled the lock state
-    // after the block and could miss a loss+relock inside it).
+    // R1 self-hearing: count 80 ms blocks during active playback with at least
+    // one degraded 20 ms reference frame. This is the honest "reference was not
+    // fully locked while playing" signal (idle silence has no DAC signal to
+    // match and must not increment this counter).
     let mut degraded_ref_blocks: u64 = 0;
     // D/T5 calibration telemetry: voice-live rising edge (mono ms) and the
     // last stat-line stamp. Only used when --barge-in-stats is on.
@@ -244,7 +304,8 @@ pub(super) fn capture_thread(
         // or a read that never returns leaves this stale and the pump turns
         // it into an audio fault — the old code retried forever and the box
         // stayed up deaf.
-        ok_ms.store(kws::mono_ms(), std::sync::atomic::Ordering::Relaxed);
+        let block_now_ms = kws::mono_ms();
+        ok_ms.store(block_now_ms, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "board-lx06")]
         let (on, muted, north_tx, epoch, play_any, vendor) = {
             let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,6 +340,12 @@ pub(super) fn capture_thread(
                 }
             }
             probe_epoch = epoch;
+        } else if (probe.is_some() || probe_mics.is_some()) && !probe_armed() {
+            // Release open probe FDs promptly when the core disarms `/run/hm-loop/arm`
+            // so unlinking `capture.pcm`/`mics.pcm` reclaims tmpfs pages immediately
+            // instead of pinning up to 640 KiB of deleted inodes until the next play.
+            probe = None;
+            probe_mics = None;
         }
         // Hardware-level privacy (onepager §3-3): muted = no uplink at all,
         // not a software flag somewhere upstream. Capture keeps draining so
@@ -328,7 +395,7 @@ pub(super) fn capture_thread(
             }
             let (cleaned_ref, ref_lock_all) = pipe.process(&decoded, &mut fused);
             block_ref_locked = ref_lock_all;
-            if !ref_lock_all {
+            if play_any && !ref_lock_all {
                 degraded_ref_blocks += 1;
             }
             if uplink_active {
@@ -376,9 +443,8 @@ pub(super) fn capture_thread(
                     m.append(&pre_out, &fused, &cleaned_ref);
                 }
             }
-            if stats_at.elapsed() >= std::time::Duration::from_secs(30) {
-                stats_at = std::time::Instant::now();
-                let st = pipe.dealias_stats();
+            let st = pipe.dealias_stats();
+            if dealias_log.should_log(st, degraded_ref_blocks, play_any, block_now_ms) {
                 fwlog!(
                     "[aec] dealias locked={} ever={} relocks={} losses={} backoffs={} degraded_blocks={}",
                     st.locked, st.ever_locked, st.relocks, st.losses, st.backoffs, degraded_ref_blocks
@@ -717,7 +783,7 @@ pub(super) struct MeasureTracks {
 impl MeasureTracks {
     fn open(dir: &std::path::Path, secs: u64) -> Option<MeasureTracks> {
         let d = dir.join("aec-measure");
-        std::fs::create_dir_all(&d).ok()?;
+        no_statx::create_dir_all(&d).ok()?;
         let mk = |name: &str| std::fs::File::create(d.join(name)).ok();
         fwlog!("[aec] measure tracks open under {}", d.display());
         Some(MeasureTracks {
@@ -859,5 +925,46 @@ mod publication_tests {
             b.on_error(&eio, 1125),
             (Some(std::time::Duration::from_millis(200)), Some(0))
         );
+    }
+
+    #[test]
+    fn dealias_log_tracker_eliminates_idle_spam_while_preserving_transitions() {
+        let mut tracker = DealiasLogTracker::default();
+        let unlocked = aec::dealias::Stats::default();
+        let locked = aec::dealias::Stats {
+            locked: true,
+            ever_locked: true,
+            relocks: 1,
+            losses: 0,
+            backoffs: 0,
+        };
+
+        // Startup emits once immediately (erle_run.py / stability_log.py).
+        assert!(tracker.should_log(unlocked, 0, false, 1_000));
+        // Unchanged idle blocks stay silent for 30 minutes (no 30s spam).
+        assert!(!tracker.should_log(unlocked, 0, false, 31_000));
+        // Even if unlocked idle ch8 noise increments `backoffs`, it must NOT spam logs.
+        let unlocked_backoff = aec::dealias::Stats {
+            backoffs: 42,
+            ..unlocked
+        };
+        assert!(!tracker.should_log(unlocked_backoff, 0, false, 600_000));
+        assert!(!tracker.should_log(unlocked_backoff, 0, false, 1_800_999));
+        // Idle heartbeat fires at +30 min.
+        assert!(tracker.should_log(unlocked_backoff, 0, false, 1_801_000));
+        assert!(!tracker.should_log(unlocked_backoff, 0, false, 1_831_000));
+
+        // Lock transition during playback logs immediately.
+        assert!(tracker.should_log(locked, 0, true, 1_832_000));
+        // Steady playback logs every 30 s, not every 80 ms.
+        assert!(!tracker.should_log(locked, 0, true, 1_861_999));
+        assert!(tracker.should_log(locked, 0, true, 1_862_000));
+
+        // Degraded counter growing while locked stays quiet until 30s OR play end.
+        assert!(!tracker.should_log(locked, 5, true, 1_865_000));
+        // Playback ends with new degraded blocks -> logs immediately.
+        assert!(tracker.should_log(locked, 5, false, 1_866_000));
+        // Back to idle -> quiet again until next transition or 30m heartbeat.
+        assert!(!tracker.should_log(locked, 5, false, 1_900_000));
     }
 }

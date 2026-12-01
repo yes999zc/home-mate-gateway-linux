@@ -7,16 +7,14 @@ use super::*;
 pub const RSS_WARN_KB: u64 = 16_384;
 pub const RSS_LIMIT_KB: u64 = 32_768;
 
-/// Process RSS in kB, read from /proc/self/status (open+read only — this
-/// kernel's compat table has no statx, see clock32/access(2) precedent).
+/// Process RSS in kB, read from /proc/self/status via fixed-buffer open+read
+/// only (never `File::read_to_string` / `metadata` — ARMv7 Linux 3.18 compat
+/// has no `statx` syscall 397).
 /// D-stage leak hunt: used by the [mem] trace lines only.
 pub fn rss_kb() -> u64 {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open("/proc/self/status") else {
+    let Ok(s) = super::no_statx::read_to_string(std::path::Path::new("/proc/self/status")) else {
         return 0;
     };
-    let mut s = String::new();
-    let _ = f.read_to_string(&mut s);
     for line in s.lines() {
         if let Some(v) = line.strip_prefix("VmRSS:") {
             return v
@@ -300,7 +298,7 @@ pub(super) struct ProbeSink {
 impl ProbeSink {
     pub(super) fn open(name: &str) -> Option<Self> {
         let dir = std::env::var("HM_LOOP_DIR").unwrap_or_else(|_| "/run/hm-loop".into());
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = super::no_statx::create_dir_all(std::path::Path::new(&dir));
         // Never take the space the firmware log needs: a diagnostic that fills
         // /run would cost the audio path its logging (the 2026-11-13 hang).
         if tmpfs_free(&dir) < PROBE_FREE_RESERVE + PROBE_MAX_BYTES {

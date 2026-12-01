@@ -9,7 +9,7 @@ use super::*;
 ///
 pub(super) fn validate_keywords_only(dir: &std::path::Path, keywords: &str) -> Result<u64, String> {
     let tokens_path = dir.join("model").join("tokens.txt");
-    let raw = std::fs::read_to_string(&tokens_path)
+    let raw = no_statx::read_to_string(&tokens_path)
         .map_err(|_| format!("model token table missing: {}", tokens_path.display()))?;
     let known: std::collections::HashSet<&str> = raw
         .lines()
@@ -52,7 +52,7 @@ pub(super) fn deploy_keywords(
     intents_hash: &str,
 ) -> (bool, String, u64, String, u32) {
     let tokens_path = dir.join("model").join("tokens.txt");
-    let Ok(raw) = std::fs::read_to_string(&tokens_path) else {
+    let Ok(raw) = no_statx::read_to_string(&tokens_path) else {
         return (
             false,
             String::new(),
@@ -142,7 +142,7 @@ pub(super) fn deploy_keywords(
     let kw_path = dir.join("kw.txt");
     // Back up the previous vocabulary (one generation is enough: the console
     // keeps the config history and can always recompile).
-    if let Ok(prev) = std::fs::read(&kw_path) {
+    if let Ok(prev) = no_statx::read_bytes(&kw_path) {
         let _ = std::fs::write(dir.join("kw.txt.bak"), prev);
     }
     let tmp = dir.join("kw.txt.tmp");

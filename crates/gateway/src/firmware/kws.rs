@@ -198,7 +198,7 @@ pub fn local_exit_for(
 /// default (0.25/3.0). The APPLIED numbers come back from the model's `ready`
 /// line, so the receipt never claims a value the spotter did not load.
 pub fn load_tuning(dir: &std::path::Path) -> Option<(f32, f32)> {
-    let raw = std::fs::read_to_string(dir.join("kw.tuning.json")).ok()?;
+    let raw = super::no_statx::read_to_string(&dir.join("kw.tuning.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let t = v["threshold"].as_f64()? as f32;
     let s = v["score"].as_f64()? as f32;
@@ -242,7 +242,7 @@ pub fn write_bundle_meta(
 
 /// Load the persisted KWS bundle identity and generation from `kw.bundle.json`.
 pub fn load_bundle_meta(dir: &std::path::Path) -> Option<(String, u64)> {
-    let raw = std::fs::read_to_string(dir.join("kw.bundle.json")).ok()?;
+    let raw = super::no_statx::read_to_string(&dir.join("kw.bundle.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let id = v["bundle_id"].as_str()?.to_string();
     let gen = v["generation"].as_u64()?;
@@ -259,7 +259,7 @@ pub fn load_bundle_meta(dir: &std::path::Path) -> Option<(String, u64)> {
 /// rather than failing closed: the CORE is still the authority either way.
 fn load_exit_words(dir: &std::path::Path) -> std::collections::HashSet<String> {
     let path = dir.join("kw.exit.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(raw) = super::no_statx::read_to_string(&path) else {
         return std::collections::HashSet::new();
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1220,7 +1220,7 @@ pub fn north_keyword(
 /// two hashes are comparable). `None` when the file cannot be read — an
 /// unreadable vocabulary is reported as "no load proof", never as a match.
 fn read_file_hash(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = super::no_statx::read_bytes(path).ok()?;
     Some(super::fnv1a_hex(&bytes))
 }
 

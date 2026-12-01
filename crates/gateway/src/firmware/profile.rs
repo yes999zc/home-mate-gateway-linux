@@ -206,10 +206,10 @@ impl DeviceProfile {
     /// Load a unit profile from `<state_dir>/profile.json` if present and
     /// valid; otherwise fall back to `DeviceProfile::for_unit(unit_id)`.
     ///
-    /// Uses `std::fs::read_to_string` directly (no `Path::exists()`/`statx`).
+    /// Uses `no_statx::read_to_string` (fixed-buffer open+read, zero `statx`).
     pub fn load_from_dir(state_dir: &Path, unit_id: &str) -> Self {
         let path = state_dir.join("profile.json");
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = super::no_statx::read_to_string(&path) {
             if let Ok(mut parsed) = serde_json::from_str::<DeviceProfile>(&raw) {
                 if parsed.unit_id.trim().is_empty() {
                     parsed.unit_id = unit_id.to_string();

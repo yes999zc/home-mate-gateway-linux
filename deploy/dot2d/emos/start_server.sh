@@ -55,12 +55,14 @@ if [ "$EMO" = "1" ]; then
     # "[barge-in] guard held: e"), which wedged the audio path. The firmware
     # log is non-blocking now; this cap + the 30 s trim + the free-space guard
     # below keep /run from filling in the first place.
-    MAX_LOG=1048576                 # 1MB cap: a quarter of /run, never /data
+    MAX_LOG=393216                  # 384 KiB cap: tight ceiling inside 4 MiB /run
+    KEEP_LOG=65536
+    NET_LOG_MAX=131072              # 128 KiB cap for /run/net.log* (ntpd O_APPEND inode)
 else
     LOG=/tmp/hm-direct.log
     MAX_LOG=5242880
+    KEEP_LOG=524288
 fi
-KEEP_LOG=524288
 SUP_LOG=$DIR/supervisor.log
 SUP_MAX=65536
 SUP_KEEP=32768
@@ -157,10 +159,29 @@ system_stopping() {
     { [ -r /run/boot-trail ] && grep -q 'stage=shutdown' /run/boot-trail 2>/dev/null; }         || { [ -r /run/messages ] && grep -q 'stage=shutdown' /run/messages 2>/dev/null; }
 }
 
-# Free KB on /run (emOS). Empty/unknown on other platforms.
+# Free KiB on /run (emOS). Empty/unknown on other platforms.
+# Uses `busybox df -k` first (Android toolbox `df` omits units or prints
+# suffixes inconsistently) and parses the column right before `<N>%`.
 run_free_kb() {
     [ "$EMO" = "1" ] || return 0
-    df /run 2>/dev/null | awk 'NR==2 {v=$4; m=(v ~ /M/); gsub(/[MK]/,"",v); if(m) v=v*1024; print int(v)}'
+    (busybox df -k /run 2>/dev/null || df -Pk /run 2>/dev/null || df -k /run 2>/dev/null) | \
+        awk 'NR>1 {for(i=2;i<=NF;i++) if($i ~ /^[0-9]+%$/ && $(i-1) ~ /^[0-9]+$/) {print $(i-1); exit}}'
+}
+
+truncate_run_net_logs() {
+    [ "$EMO" = "1" ] || return 0
+    [ -f /run/net.log.1 ] && [ ! -L /run/net.log.1 ] && : > /run/net.log.1 2>/dev/null
+    [ -f /run/net.log ] && [ ! -L /run/net.log ] && : > /run/net.log 2>/dev/null
+}
+
+truncate_if_over() {
+    F="$1"
+    CAP="$2"
+    [ -f "$F" ] && [ ! -L "$F" ] || return 0
+    SZ=$(wc -c < "$F" 2>/dev/null)
+    if [ -n "$SZ" ] && [ "$SZ" -gt "$CAP" ] 2>/dev/null; then
+        : > "$F" 2>/dev/null
+    fi
 }
 
 # Keep the log from starting a child into a full filesystem.
@@ -168,37 +189,90 @@ make_room() {
     [ "$EMO" = "1" ] || return 0
     FREE=$(run_free_kb)
     [ -n "$FREE" ] || return 0
-    if [ "$FREE" -lt 384 ]; then
+    if [ "$FREE" -lt 768 ] 2>/dev/null; then
         SIZE=$(wc -c < "$LOG" 2>/dev/null)
-        tail -c 65536 "$LOG" > "${LOG}.1" 2>/dev/null
-        : > "$LOG"
-        sup_log "low /run (${FREE}KB free, log ${SIZE}B) — kept the log tail, starting with a clean file"
+        # Never write a backup copy onto a tight tmpfs: delete .1 and truncate in place.
+        rm -f "${LOG}.1" 2>/dev/null
+        : > "$LOG" 2>/dev/null
+        truncate_run_net_logs
+        sup_log "low /run (${FREE}KB free, log ${SIZE}B) — truncated in place, starting with a clean file"
         FREE=$(run_free_kb)
-        if [ -n "$FREE" ] && [ "$FREE" -lt 128 ]; then
+        if [ -n "$FREE" ] && [ "$FREE" -lt 128 ] 2>/dev/null; then
             sup_log "still only ${FREE}KB free on /run — waiting before starting the child"
             sleep 5
         fi
     fi
 }
 
+# Node identity (#22): one supervisor script for every device. Production
+# firmware (`resolve_production_device_id`) hard-exits without an explicit
+# identity and NEVER falls back to "dot2-d". Validate BEFORE spawning the
+# background log trimmer so early exits never leak orphan subshells.
+if [ ! -r "$DIR/device-id" ]; then
+    sup_log "ERROR missing $DIR/device-id — refusing to start (provision e.g.: echo dot2-d > $DIR/device-id)"
+    echo "ERROR: missing $DIR/device-id; production firmware has no default fallback. Provision it before starting." >&2
+    exit 1
+fi
+DEVICE_ID=$(cat "$DIR/device-id" 2>/dev/null)
+case "$DEVICE_ID" in
+    ''|*[!a-z0-9-]*)
+        sup_log "ERROR invalid $DIR/device-id '$DEVICE_ID' (must match [a-z0-9-]+) — refusing to start"
+        echo "ERROR: invalid $DIR/device-id '$DEVICE_ID' (must match [a-z0-9-]+)." >&2
+        exit 1
+        ;;
+    *)
+        DEVICE_FLAG="--device-id $DEVICE_ID"
+        ;;
+esac
+
 # ── RAM log cap (chatty firmware output stays on tmpfs, wiped at boot).
 #    30 s, not 300: the cap is a hard ceiling only if it is enforced often
 #    enough; a 5-minute window could still fill /run before the first trim.
+SUP_PID=$$
 (
+    SLEEP_PID=0
+    trap '[ "$SLEEP_PID" -gt 0 ] 2>/dev/null && kill "$SLEEP_PID" 2>/dev/null; exit 0' TERM INT
     while true; do
-        sleep 30
+        sleep 30 &
+        SLEEP_PID=$!
+        wait $SLEEP_PID
+        SLEEP_PID=0
+        kill -0 "$SUP_PID" 2>/dev/null || exit 0
+        FREE=$(run_free_kb)
+        if [ -n "$FREE" ] && [ "$FREE" -lt 768 ] 2>/dev/null; then
+            rm -f "${LOG}.1" 2>/dev/null
+            : > "$LOG" 2>/dev/null
+            truncate_run_net_logs
+            echo "[supervisor] emergency log truncate: /run ${FREE}KiB free" >> "$LOG" 2>/dev/null
+            continue
+        fi
+        if [ "$EMO" = "1" ]; then
+            truncate_if_over /run/net.log.1 "$NET_LOG_MAX"
+            truncate_if_over /run/net.log "$NET_LOG_MAX"
+        fi
         SIZE=$(wc -c < "$LOG" 2>/dev/null)
-        if [ -n "$SIZE" ] && [ "$SIZE" -gt "$MAX_LOG" ]; then
-            tail -c $KEEP_LOG "$LOG" > "${LOG}.1" 2>/dev/null
-            : > "$LOG"
-            echo "[supervisor] log trimmed: ${SIZE} bytes" >> "$LOG"
+        if [ -n "$SIZE" ] && [ "$SIZE" -gt "$MAX_LOG" ] 2>/dev/null; then
+            if [ "$EMO" != "1" ] || [ -z "$FREE" ] || [ "$FREE" -ge 1024 ] 2>/dev/null; then
+                tail -c $KEEP_LOG "$LOG" > "${LOG}.1" 2>/dev/null
+            else
+                rm -f "${LOG}.1" 2>/dev/null
+            fi
+            : > "$LOG" 2>/dev/null
+            echo "[supervisor] log trimmed: ${SIZE} bytes" >> "$LOG" 2>/dev/null
         fi
     done
 ) &
 TRIM_PID=$!
 
 CHILD=0
-trap 'sup_log "term signalled — supervisor exiting"; kill $CHILD $TRIM_PID 2>/dev/null; wait $CHILD 2>/dev/null; amp_off; exit 0' TERM INT
+cleanup_trim() {
+    if [ "$TRIM_PID" -gt 0 ] 2>/dev/null; then
+        kill "$TRIM_PID" 2>/dev/null
+        TRIM_PID=0
+    fi
+}
+trap 'cleanup_trim' EXIT
+trap 'sup_log "term signalled — supervisor exiting"; [ "$CHILD" -gt 0 ] 2>/dev/null && kill "$CHILD" 2>/dev/null; cleanup_trim; [ "$CHILD" -gt 0 ] 2>/dev/null && wait "$CHILD" 2>/dev/null; amp_off; exit 0' TERM INT
 
 # ── A/B slots + fast-exit swap. No EchoMuse fallback.
 [ -e $DIR/current ] || ln -sf $DIR/audio_a $DIR/current
@@ -254,28 +328,6 @@ if [ -r "$DIR/barge-args" ]; then
     sup_log "barge args: $BARGE_FLAG"
 fi
 
-# Node identity (#22): one supervisor script for every device. Production
-# firmware (`resolve_production_device_id`) hard-exits without an explicit
-# identity and NEVER falls back to "dot2-d". Fail loudly here before entering
-# the supervisor loop if $DIR/device-id is missing or invalid so fast-exit A/B
-# rollback slots are not burned on an unprovisioned unit.
-if [ ! -r "$DIR/device-id" ]; then
-    sup_log "ERROR missing $DIR/device-id — refusing to start (provision e.g.: echo dot2-d > $DIR/device-id)"
-    echo "ERROR: missing $DIR/device-id; production firmware has no default fallback. Provision it before starting." >&2
-    exit 1
-fi
-DEVICE_ID=$(cat "$DIR/device-id" 2>/dev/null)
-case "$DEVICE_ID" in
-    ''|*[!a-z0-9-]*)
-        sup_log "ERROR invalid $DIR/device-id '$DEVICE_ID' (must match [a-z0-9-]+) — refusing to start"
-        echo "ERROR: invalid $DIR/device-id '$DEVICE_ID' (must match [a-z0-9-]+)." >&2
-        exit 1
-        ;;
-    *)
-        DEVICE_FLAG="--device-id $DEVICE_ID"
-        ;;
-esac
-
 while true; do
     make_room
     START_TIME=$(date +%s)
@@ -299,12 +351,14 @@ while true; do
     # the fallback firmware and 0.0.38 was blamed for a teardown artifact.
     if system_stopping; then
         sup_log "boot=#$BOOT_COUNT system is shutting down — supervisor exiting"
+        cleanup_trim
         exit 0
     fi
     # Exit code 0 is the firmware's TERM handler: an intentional stop. Do not
     # restart and never treat it as a failed start (2026-11-13).
     if [ "$EXIT_CODE" = "0" ]; then
         sup_log "boot=#$BOOT_COUNT clean exit (code 0) — intentional stop, supervisor exiting"
+        cleanup_trim
         exit 0
     fi
     # Exit code 75 is the firmware's unrecoverable-audio-fault exit (M4): the

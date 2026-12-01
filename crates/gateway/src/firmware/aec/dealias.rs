@@ -52,7 +52,7 @@ struct Inner {
 /// The locked/loss telemetry is the on-device PROOF that "written samples
 /// equal the loopback" holds on this unit (user verification gate,
 /// 2026-11-08).
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
     pub locked: bool,
     pub ever_locked: bool,

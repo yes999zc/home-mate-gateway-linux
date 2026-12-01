@@ -547,13 +547,16 @@ fn run_firmware(mut args: impl Iterator<Item = String>) {
                     Some("rui") => cfg.loudness_curve = Some(loudness::Curve::Rui),
                     Some("custom") => cfg.loudness_curve = Some(loudness::Curve::Custom),
                     Some("echomuse") => cfg.loudness_curve = Some(loudness::Curve::EchoMuse),
+                    Some("off") => cfg.loudness_curve = Some(loudness::Curve::Off),
                     Some(other) => {
-                        eprintln!("--loudness-curve takes 'rui', 'official', 'custom' or 'echomuse' (got '{other}')");
+                        eprintln!(
+                            "--loudness-curve takes 'rui', 'official', 'custom', 'echomuse' or 'off' (got '{other}')"
+                        );
                         std::process::exit(2);
                     }
                     None => {
                         eprintln!(
-                            "--loudness-curve needs 'rui', 'official', 'custom' or 'echomuse'"
+                            "--loudness-curve needs 'rui', 'official', 'custom', 'echomuse' or 'off'"
                         );
                         std::process::exit(2);
                     }
@@ -761,7 +764,9 @@ fn run_firmware(mut args: impl Iterator<Item = String>) {
         }
         std::process::exit(2);
     }
-    if !std::path::Path::new(&cfg.led_frame_path).exists() {
+    if !home_mate_device_gateway::firmware::no_statx::path_exists(std::path::Path::new(
+        &cfg.led_frame_path,
+    )) {
         eprintln!(
             "LED frame node {} not found — is this the dot2-d board?",
             cfg.led_frame_path

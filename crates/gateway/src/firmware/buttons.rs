@@ -282,7 +282,7 @@ impl ButtonHub {
                 );
             }
         }
-        let node_exists = std::path::Path::new("/dev/uinput").exists();
+        let node_exists = super::no_statx::path_exists(std::path::Path::new("/dev/uinput"));
         let uinput = if node_exists {
             match setup_uinput() {
                 Ok(u) => Some(u),

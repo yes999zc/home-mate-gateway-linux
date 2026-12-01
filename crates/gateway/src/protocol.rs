@@ -808,8 +808,10 @@ pub enum CoreFrame {
     },
     /// 2026-11-14 (M6c-2): the output tone, applied live to the playback
     /// thread. `curve` picks the fixed voicing ("rui" | "official" |
-    /// "echomuse" | "custom"); `bands` is the user's own peaking EQ on top
-    /// of it (Custom: the bands ARE the curve). Empty bands = none.
+    /// "echomuse" | "custom" | "off"); `bands` is the user's own peaking EQ on
+    /// top of it (Custom: the bands ARE the curve; Off: bypasses all loudness,
+    /// voicing, EQ, compression and limiting for original-sound passthrough).
+    /// Empty bands = none.
     AudioEq {
         device: String,
         curve: String,

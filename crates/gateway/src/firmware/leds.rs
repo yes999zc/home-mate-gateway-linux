@@ -446,9 +446,9 @@ pub struct SavedLedConfig {
     pub timezone: Option<String>,
 }
 
-/// Load `<state_dir>/led_config.json` without `statx` (direct `read_to_string`).
+/// Load `<state_dir>/led_config.json` without `statx` (fixed-buffer open+read).
 pub fn load_led_config(state_dir: &Path) -> Option<SavedLedConfig> {
-    let raw = std::fs::read_to_string(state_dir.join("led_config.json")).ok()?;
+    let raw = super::no_statx::read_to_string(&state_dir.join("led_config.json")).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -461,7 +461,7 @@ pub fn save_led_config(
     tz_offset_minutes: i16,
     timezone: Option<String>,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(state_dir)
+    super::no_statx::create_dir_all(state_dir)
         .map_err(|e| format!("create state_dir {}: {e}", state_dir.display()))?;
     let doc = SavedLedConfig {
         night_mode,

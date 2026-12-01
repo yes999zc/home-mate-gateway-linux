@@ -205,7 +205,9 @@ impl Role {
             return;
         }
         let bak = format!("{wpa_conf}.hm-bak");
-        if let Err(e) = std::fs::copy(wpa_conf, &bak) {
+        if let Err(e) =
+            no_statx::copy_file(std::path::Path::new(wpa_conf), std::path::Path::new(&bak))
+        {
             exit_provisioning_and_report("reverted", format!("backup failed: {e}"), &ssid);
             return;
         }
@@ -225,7 +227,7 @@ impl Role {
             }
         }
         // Watchdog fired: restore the backup and re-join the old network.
-        let _ = std::fs::copy(&bak, wpa_conf);
+        let _ = no_statx::copy_file(std::path::Path::new(&bak), std::path::Path::new(wpa_conf));
         let _ = Self::wpa_cli(&["reconfigure"]);
         let restore_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(Self::WIFI_JOIN_TIMEOUT_SECS);
@@ -258,7 +260,7 @@ impl Role {
 }
 
 pub(super) fn load_state(state_dir: &std::path::Path) -> (u64, bool) {
-    let v = std::fs::read_to_string(state_dir.join("state.json"))
+    let v = no_statx::read_to_string(&state_dir.join("state.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     match v {
@@ -271,7 +273,7 @@ pub(super) fn load_state(state_dir: &std::path::Path) -> (u64, bool) {
 }
 
 pub(super) fn save_state(state_dir: &std::path::Path, level: u64, muted: bool) {
-    let _ = std::fs::create_dir_all(state_dir);
+    let _ = no_statx::create_dir_all(state_dir);
     // v1 mechanism (#13): the latch is now writable from the network too, so
     // "persisted" must be honest — tmp+rename (atomic on this filesystem),
     // and a failure is LOGGED, not swallowed: a mute that survives reboot in
