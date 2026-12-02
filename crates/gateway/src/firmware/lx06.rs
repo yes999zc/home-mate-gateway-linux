@@ -72,9 +72,12 @@ fn encode_ref_i16_to_s24_3le(sample: i16, out: &mut [u8]) {
 /// Decimate 3×N frames of 48 kHz 8-channel `S32_LE` (LX06 `hw:0,3`) into N
 /// frames of 16 kHz 9-channel `S24_3LE` expected by `capture_thread`:
 ///   - `ch0..5`: 6 anti-alias-averaged PDM mics (`>> 12`)
-///   - `ch6`:    mean of `ch0..5` (fills the 7th mic slot for 7-mic fusion)
-///   - `ch7`:    0
-///   - `ch8`:    anti-alias-averaged stereo digital loopback `ch6..7` (`>> 16`)
+///   - `ch6`: fixed un-comb-filtered perimeter mic `ch0` (fills the high-band
+///     `> 1.4 kHz` centre slot of `ArrayMixer` so off-axis speech is not
+///     comb-filtered to zero; low band `< 1.4 kHz` still uses the coherent
+///     perimeter array average)
+///   - `ch7`: 0
+///   - `ch8`: anti-alias-averaged stereo digital loopback `ch6..7` (`>> 16`)
 pub fn decimate_lx06_s32_to_s24_9ch(raw_s32: &[u8], out_s24: &mut [u8]) -> usize {
     const IN_FRAME_BYTES: usize = LX06_CAP_CHANNELS * 4; // 32 B per 48k frame
     const TRIPLET_BYTES: usize = IN_FRAME_BYTES * 3; // 96 B per 16k output frame
@@ -113,21 +116,21 @@ pub fn decimate_lx06_s32_to_s24_9ch(raw_s32: &[u8], out_s24: &mut [u8]) -> usize
         }
 
         let mut mic_i16 = [0i16; 6];
-        let mut six_mic_acc = 0i32;
         for c in 0..6 {
             let avg = mic_sum[c] / 3;
             let scaled = (avg >> LX06_MIC_SHIFT).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
             mic_i16[c] = scaled;
-            six_mic_acc += scaled as i32;
             encode_i16_to_s24_3le(
                 scaled,
                 &mut out_s24[out_base + c * 3..out_base + (c + 1) * 3],
             );
         }
 
-        // ch6: synthetic 7th mic = mean of the 6 perimeter mics.
-        let ch6_i16 = (six_mic_acc / 6).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        encode_i16_to_s24_3le(ch6_i16, &mut out_s24[out_base + 6 * 3..out_base + 7 * 3]);
+        // ch6: fixed un-comb-filtered perimeter mic `ch0` for ArrayMixer's
+        // high-band (> 1.4 kHz) slot. Putting `mean(ch0..5)` here previously
+        // forced `ArrayMixer::difference ≡ 0`, comb-filtering off-axis speech
+        // consonants/sibilants during music playback (Issue #13 RC-1).
+        encode_i16_to_s24_3le(mic_i16[0], &mut out_s24[out_base + 6 * 3..out_base + 7 * 3]);
 
         // ch7: unused pad channel.
         out_s24[out_base + 7 * 3..out_base + 8 * 3].fill(0);
@@ -879,5 +882,73 @@ mod tests {
         q.push_err(io::Error::from_raw_os_error(libc::EPIPE));
         let err = q.pop_frames(&mut out, 1).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    /// Issue #13 RC-1: feeding fixed `ch0` into `ch6` preserves high-band
+    /// (> 1.4 kHz) off-axis speech that comb-filters to zero in `mean(ch0..5)`,
+    /// while preserving coherent low-band (< 1.4 kHz) unity gain through
+    /// `ArrayMixer`.
+    #[test]
+    fn lx06_ch6_preserves_off_axis_high_band_through_array_mixer() {
+        const OUT_N: usize = 1024;
+        const IN_N: usize = OUT_N * 3;
+        let mut raw_hi = Vec::with_capacity(IN_N * LX06_CAP_CHANNELS * 4);
+        let mut raw_lo = Vec::with_capacity(IN_N * LX06_CAP_CHANNELS * 4);
+
+        // 1. High-band (3.5 kHz) off-axis speech with uniform 60-degree phase
+        //    steps across the 6 perimeter mics -> exact comb-filter null
+        //    (`mean(ch0..5) == 0`) while `ch0` carries the full 3.5 kHz wave.
+        for n in 0..IN_N {
+            let t = n as f64 / LX06_CAP_RATE as f64;
+            for c in 0..6 {
+                let phase = (c as f64) * std::f64::consts::PI / 3.0;
+                let s = (((2.0 * std::f64::consts::PI * 3500.0 * t + phase).sin() * 8000.0) as i32)
+                    << LX06_MIC_SHIFT;
+                raw_hi.extend_from_slice(&s.to_le_bytes());
+            }
+            raw_hi.extend_from_slice(&0i32.to_le_bytes());
+            raw_hi.extend_from_slice(&0i32.to_le_bytes());
+
+            // 2. Low-band (300 Hz) coherent signal identical across all 6 mics.
+            let lo = (((2.0 * std::f64::consts::PI * 300.0 * t).sin() * 6000.0) as i32)
+                << LX06_MIC_SHIFT;
+            for _ in 0..6 {
+                raw_lo.extend_from_slice(&lo.to_le_bytes());
+            }
+            raw_lo.extend_from_slice(&0i32.to_le_bytes());
+            raw_lo.extend_from_slice(&0i32.to_le_bytes());
+        }
+
+        let run_mixer = |raw: &[u8]| -> (f64, f64) {
+            let mut s24 = vec![0u8; OUT_N * OUT_FRAME_BYTES];
+            assert_eq!(decimate_lx06_s32_to_s24_9ch(raw, &mut s24), OUT_N);
+            let mut decoded = Vec::new();
+            super::super::capture::decode_s24_block(&s24, &mut decoded);
+            let chans: Vec<Vec<i16>> = (0..super::super::aec::MIC_CHANNELS)
+                .map(|c| decoded.iter().map(|r| r[c]).collect())
+                .collect();
+            let refs: Vec<&[i16]> = chans.iter().map(|v| v.as_slice()).collect();
+            let mut mixed = vec![0i16; OUT_N];
+            let mut mixer = super::super::aec::fusion::ArrayMixer::new();
+            mixer.process(&refs, &mut mixed);
+            let rms = |xs: &[i16]| -> f64 {
+                let sq: f64 = xs[128..].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                (sq / (xs.len() - 128) as f64).sqrt()
+            };
+            (rms(&chans[0]), rms(&mixed))
+        };
+
+        let (hi_ch0_rms, hi_mixed_rms) = run_mixer(&raw_hi);
+        assert!(
+            hi_mixed_rms > 0.85 * hi_ch0_rms,
+            "3.5 kHz off-axis speech collapsed in ArrayMixer: ch0={hi_ch0_rms:.1} mixed={hi_mixed_rms:.1}"
+        );
+
+        let (lo_ch0_rms, lo_mixed_rms) = run_mixer(&raw_lo);
+        let lo_ratio = lo_mixed_rms / lo_ch0_rms;
+        assert!(
+            (lo_ratio - 1.0).abs() < 0.05,
+            "300 Hz coherent low-band gain drifted: ch0={lo_ch0_rms:.1} mixed={lo_mixed_rms:.1} ratio={lo_ratio:.3}"
+        );
     }
 }

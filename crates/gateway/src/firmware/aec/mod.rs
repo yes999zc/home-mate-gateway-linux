@@ -96,6 +96,10 @@ impl Pipeline {
         self.direct_clean_ref = direct;
     }
 
+    pub fn is_direct_clean_ref(&self) -> bool {
+        self.direct_clean_ref
+    }
+
     pub fn dealias_stats(&self) -> dealias::Stats {
         if self.direct_clean_ref {
             dealias::Stats {
@@ -169,6 +173,51 @@ impl Pipeline {
     }
 }
 
+/// Runtime silent-reference watchdog for `direct_clean_ref` boards (Issue #13 RC-3).
+///
+/// On boards whose hardware loopback bypasses `Dealias`, a misrouted ALSA
+/// loopback control (e.g., `Loopback tmdin lb source = TDMOUT_B`) delivers
+/// all-zero `ch8` while the speaker plays loudly. Without this check,
+/// `Pipeline::process` unconditionally reported `lock_all = true` and hid
+/// broken AEC behind `EchoPathHealth::Healthy`.
+#[derive(Debug, Default)]
+pub struct DirectRefWatchdog {
+    silent_streak: u32,
+    degraded: bool,
+}
+
+impl DirectRefWatchdog {
+    /// Reference below this dBFS is treated as silent/missing loopback.
+    pub const SILENT_REF_DBFS: f32 = -80.0;
+    /// Pre-AEC mic above this dBFS indicates active acoustic energy in the room.
+    pub const LOUD_MIC_DBFS: f32 = -35.0;
+    /// Sustained 80 ms playback blocks required before tripping degraded (320 ms).
+    pub const TRIGGER_BLOCKS: u32 = 4;
+
+    /// Observe one 80 ms block and return `(ref_healthy, state_changed)`.
+    pub fn observe(&mut self, play_any: bool, ref_db: f32, pre_mic_db: f32) -> (bool, bool) {
+        let was_degraded = self.degraded;
+        if !play_any || ref_db >= Self::SILENT_REF_DBFS {
+            self.silent_streak = 0;
+            self.degraded = false;
+        } else if pre_mic_db > Self::LOUD_MIC_DBFS {
+            self.silent_streak = self.silent_streak.saturating_add(1);
+            if self.silent_streak >= Self::TRIGGER_BLOCKS {
+                self.degraded = true;
+            }
+        } else {
+            // Require consecutive loud-mic blocks; isolated ambient blips during
+            // silent pauses must not accumulate into a false degraded verdict.
+            self.silent_streak = 0;
+        }
+        (!self.degraded, self.degraded != was_degraded)
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +232,38 @@ mod tests {
             pipeline.sampling_rates(),
             vec![SPEEX_RATE as i32; MIC_CHANNELS]
         );
+    }
+
+    #[test]
+    fn direct_ref_watchdog_degrades_only_on_sustained_silent_ref_with_loud_mic() {
+        let mut wd = DirectRefWatchdog::default();
+        // Quiet playback pauses (silent ref + quiet room mic) never trip degraded.
+        for _ in 0..10 {
+            assert_eq!(wd.observe(true, -120.0, -55.0), (true, false));
+        }
+        // Isolated non-consecutive ambient blips separated by quiet blocks never trip degraded.
+        for _ in 0..6 {
+            assert_eq!(wd.observe(true, -90.0, -20.0), (true, false));
+            assert_eq!(wd.observe(true, -90.0, -55.0), (true, false));
+        }
+        assert!(!wd.is_degraded());
+        // Loud pre-mic with silent ref trips degraded on block 4 (320 ms).
+        for _ in 0..3 {
+            assert_eq!(wd.observe(true, -90.0, -20.0), (true, false));
+        }
+        assert_eq!(wd.observe(true, -90.0, -20.0), (false, true));
+        assert!(wd.is_degraded());
+        assert_eq!(wd.observe(true, -120.0, -25.0), (false, false));
+
+        // Any active reference recovers immediately.
+        assert_eq!(wd.observe(true, -28.0, -22.0), (true, true));
+        assert!(!wd.is_degraded());
+
+        // Playback stop also clears degraded state.
+        for _ in 0..4 {
+            wd.observe(true, -120.0, -18.0);
+        }
+        assert!(wd.is_degraded());
+        assert_eq!(wd.observe(false, -120.0, -18.0), (true, true));
     }
 }

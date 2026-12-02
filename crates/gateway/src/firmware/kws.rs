@@ -180,6 +180,101 @@ pub enum KwsLifecycleEvent {
 
 pub type KwsLifecycleSink = Arc<dyn Fn(KwsLifecycleEvent) + Send + Sync>;
 
+/// Acoustic/playback context consulted when deciding whether a spotted retreat
+/// keyword may cut playback locally (Issue #13 RC-4).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LocalExitContext {
+    /// True when ONLY media (`play_live[1]`) is active and TTS voice
+    /// (`play_live[0]`) is silent. Music cannot speak our retreat phrase, so
+    /// pre-AEC echo correlation must not veto local media stop.
+    pub media_only: bool,
+    /// Peak post-AEC residual minus cleaned reference level (`post_db - ref_db`)
+    /// over the wake phrase window when reference is active and locked.
+    pub post_minus_ref_db: Option<f32>,
+}
+
+/// Minimum `post_db - ref_db` margin (dB) demonstrating near-end speech
+/// dominates residual echo enough to allow local exit even when `suspected`.
+pub const LOCAL_EXIT_NEAREND_MARGIN_DB: f32 = -4.0;
+
+/// Tracks `linear_post_db - ref_hold_db` across 80 ms capture blocks (Issue #13 RC-4).
+///
+/// Using a short 3-block (240 ms) peak-hold on `ref_db` prevents normal TTS
+/// inter-word pauses (where instantaneous `ref_db` drops before room reverb
+/// decays in `linear_post_db`) from faking a positive near-end margin and
+/// bypassing TTS self-heard protection.
+#[derive(Debug, Clone)]
+pub struct PostRefMarginTracker {
+    recent_ref_db: [f32; 3],
+    cursor: usize,
+}
+
+impl Default for PostRefMarginTracker {
+    fn default() -> Self {
+        Self {
+            recent_ref_db: [-120.0; 3],
+            cursor: 0,
+        }
+    }
+}
+
+impl PostRefMarginTracker {
+    /// Held reference must exceed this dBFS to treat speaker output as loud/active.
+    pub const MIN_ACTIVE_REF_DB: f32 = -40.0;
+    /// Post-AEC mic level must exceed this dBFS to count as genuine near-end speech
+    /// rather than low-level room reverberation.
+    pub const MIN_NEAREND_POST_DB: f32 = -32.0;
+
+    pub fn observe(
+        &mut self,
+        play_any: bool,
+        ref_locked: bool,
+        ref_db: f32,
+        linear_post_db: f32,
+    ) -> f32 {
+        if !play_any || !ref_locked {
+            self.recent_ref_db = [-120.0; 3];
+            self.cursor = 0;
+            return -120.0;
+        }
+        self.recent_ref_db[self.cursor] = if ref_db.is_finite() { ref_db } else { -120.0 };
+        self.cursor = (self.cursor + 1) % self.recent_ref_db.len();
+        let ref_hold_db = self.recent_ref_db.iter().copied().fold(-120.0f32, f32::max);
+        if ref_hold_db > Self::MIN_ACTIVE_REF_DB
+            && linear_post_db.is_finite()
+            && linear_post_db > Self::MIN_NEAREND_POST_DB
+        {
+            linear_post_db - ref_hold_db
+        } else {
+            -120.0
+        }
+    }
+}
+
+pub type LocalExitContextSource = Arc<dyn Fn(u64) -> LocalExitContext + Send + Sync>;
+
+/// Contract v2 §2.5 (#5) + Issue #13 RC-4: may this retreat hit be acted on
+/// locally? Always requires the word to be in `exit_words`. When the echo
+/// guard did not suspect self-hearing (`!suspected`), allow immediately. When
+/// `suspected`, still allow during media-only playback (`!play_live[0] && play_live[1]`)
+/// OR when post-AEC near-end speech dominates residual echo
+/// (`post_db - ref_db >= -4 dB`), while keeping TTS self-heard protection intact.
+pub fn local_exit_allowed(
+    keyword: &str,
+    exit_words: &std::collections::HashSet<String>,
+    suspected: bool,
+    ctx: LocalExitContext,
+) -> bool {
+    if !exit_words.contains(keyword.trim()) {
+        return false;
+    }
+    if !suspected || ctx.media_only {
+        return true;
+    }
+    ctx.post_minus_ref_db
+        .is_some_and(|margin| margin.is_finite() && margin >= LOCAL_EXIT_NEAREND_MARGIN_DB)
+}
+
 /// Contract v2 §2.5 (#5): may this hit be acted on locally? Yes only when
 /// the word's intent is retreat AND the echo guard did not suspect the
 /// microphone heard our own speakers. Pure, so the two-veto rule (meaning,
@@ -189,7 +284,7 @@ pub fn local_exit_for(
     exit_words: &std::collections::HashSet<String>,
     suspected: bool,
 ) -> bool {
-    !suspected && exit_words.contains(keyword.trim())
+    local_exit_allowed(keyword, exit_words, suspected, LocalExitContext::default())
 }
 
 /// Contract v2 #4 (2026-11-16): the spotter's sensitivity, written by a
@@ -504,7 +599,7 @@ pub fn spawn(
     retreat: Option<RetreatSink>,
 ) -> KwsFeed {
     spawn_with_admission(
-        dir, cpu, device, north, guard, level, retreat, None, None, None,
+        dir, cpu, device, north, guard, level, retreat, None, None, None, None,
     )
 }
 
@@ -552,6 +647,7 @@ pub(super) fn spawn_with_admission(
     guard: Option<Guard>,
     level: Option<LevelSource>,
     retreat: Option<RetreatSink>,
+    exit_ctx: Option<LocalExitContextSource>,
     admit: Option<HitAdmission>,
     lifecycle: Option<KwsLifecycleSink>,
     bundle_floor: Option<(Option<String>, u64)>,
@@ -603,6 +699,7 @@ pub(super) fn spawn_with_admission(
                 guard,
                 level,
                 retreat,
+                exit_ctx,
                 admit,
                 lifecycle,
                 status,
@@ -656,6 +753,7 @@ fn supervise(
     guard: Option<Guard>,
     level: Option<LevelSource>,
     retreat: Option<RetreatSink>,
+    exit_ctx: Option<LocalExitContextSource>,
     admit: Option<HitAdmission>,
     lifecycle: Option<KwsLifecycleSink>,
     status: SharedStatus,
@@ -815,6 +913,7 @@ fn supervise(
         let level_r = level.clone();
         let hash_r = spawn_hash.clone();
         let retreat_r = retreat.clone();
+        let exit_ctx_r = exit_ctx.clone();
         let admit_r = admit.clone();
         let lifecycle_r = lifecycle.clone();
         let exit_r = exit_words.clone();
@@ -832,6 +931,7 @@ fn supervise(
                         &guard_r,
                         &level_r,
                         &retreat_r,
+                        &exit_ctx_r,
                         &admit_r,
                         &lifecycle_r,
                         &exit_r,
@@ -1003,6 +1103,7 @@ fn read_events(
     guard: &Option<Guard>,
     level: &Option<LevelSource>,
     retreat: &Option<RetreatSink>,
+    exit_ctx: &Option<LocalExitContextSource>,
     admit: &Option<HitAdmission>,
     lifecycle: &Option<KwsLifecycleSink>,
     exit_words: &std::collections::HashSet<String>,
@@ -1099,12 +1200,12 @@ fn read_events(
                         .map(|l| format!("{l}ms"))
                         .unwrap_or_else(|| "n/a".into())
                 );
-                // Contract v2 §2.5 (#5, 2026-11-16): a RETREAT word the guard
-                // did NOT call self-heard cuts this device's audio now and
-                // defers sending `Keyword` until `FlushDone` emits
-                // `LocalExitFlushed` so Core observes the local flush strictly
-                // BEFORE `Keyword` closes the session.
-                let send_now = if local_exit_for(&keyword, exit_words, suspected) {
+                // Contract v2 §2.5 (#5) + Issue #13 RC-4: a RETREAT word cuts
+                // this device's audio immediately unless self-heard during TTS
+                // without near-end speech dominance, and defers `Keyword` until
+                // `FlushDone` emits `LocalExitFlushed`.
+                let local_ctx = exit_ctx.as_ref().map(|f| f(window_ms)).unwrap_or_default();
+                let send_now = if local_exit_allowed(&keyword, exit_words, suspected, local_ctx) {
                     match retreat {
                         Some(r) => match r(&keyword, fed_ms, kw_frame) {
                             None => {

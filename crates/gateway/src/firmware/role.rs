@@ -174,6 +174,9 @@ pub(super) struct Shared {
     /// `lag_ms` later. A window PEAK rather than the instantaneous level: by
     /// the time the model fires, the phrase may already be over.
     pub(super) mic_level: LevelWindow,
+    /// Issue #13 RC-4: sliding window of `post_db - ref_db` (dB) during locked
+    /// active playback so retreat words can confirm near-end dominance over TTS.
+    pub(super) post_ref_margin: LevelWindow,
     /// Per-channel generation bumped on every Play/PlayBegin/Stop/teardown so
     /// an in-flight decode in the decode worker drops its stale output.
     pub(super) decode_gen: [u64; 2],
@@ -532,6 +535,7 @@ impl Firmware {
                 local_exit: None,
                 play_tx: None,
                 mic_level: LevelWindow::default(),
+                post_ref_margin: LevelWindow::default(),
                 decode_gen: [0, 0],
                 link_gen: 0,
                 negotiated_protocol: 0,
@@ -879,6 +883,14 @@ impl Firmware {
                 let (id, gen) = sh.config_journal.active_kws_bundle();
                 (gen > 0 || id.is_some()).then_some((id, gen))
             };
+            let exit_ctx_shared = shared.clone();
+            let exit_ctx: kws::LocalExitContextSource = Arc::new(move |window_ms: u64| {
+                let sh = exit_ctx_shared.lock().unwrap_or_else(|e| e.into_inner());
+                kws::LocalExitContext {
+                    media_only: !sh.play_live[0] && sh.play_live[1],
+                    post_minus_ref_db: sh.post_ref_margin.peak_over_ms(window_ms),
+                }
+            });
             let feed = kws::spawn_with_admission(
                 cfg.kws_dir.clone(),
                 cfg.kws_cpu,
@@ -887,6 +899,7 @@ impl Firmware {
                 Some(guard),
                 Some(level),
                 Some(on_retreat),
+                Some(exit_ctx),
                 admit,
                 Some(on_lifecycle),
                 journal_kws_floor,

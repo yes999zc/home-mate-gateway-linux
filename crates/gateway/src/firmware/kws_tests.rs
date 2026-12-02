@@ -300,6 +300,102 @@ fn only_an_unshadowed_retreat_word_is_acted_on_locally() {
     );
 }
 
+/// Issue #13 RC-4: allow local exit during media-only playback (`!voice && music`)
+/// or when post-AEC near-end speech dominates residual echo (`post_db - ref_db >= -4 dB`),
+/// while preserving TTS self-heard protection when voice is playing without dominance.
+#[test]
+fn local_exit_allows_media_only_and_dominant_nearend_without_weakening_tts_guard() {
+    let mut words = std::collections::HashSet::new();
+    words.insert("停止播放".to_string());
+    words.insert("退下吧".to_string());
+
+    // Media-only playback: music cannot speak our retreat word -> allow local exit.
+    let media_ctx = LocalExitContext {
+        media_only: true,
+        post_minus_ref_db: Some(-18.0),
+    };
+    assert!(local_exit_allowed("停止播放", &words, true, media_ctx));
+    assert!(local_exit_allowed("退下吧", &words, true, media_ctx));
+    // Non-retreat wake word is STILL never a local exit even during media-only playback.
+    assert!(!local_exit_allowed("你好小智", &words, true, media_ctx));
+
+    // TTS playback (`media_only = false`) with pure echo (margin < -4 dB or None) -> VETOED.
+    let tts_echo_ctx = LocalExitContext {
+        media_only: false,
+        post_minus_ref_db: Some(-12.0),
+    };
+    assert!(!local_exit_allowed("停止播放", &words, true, tts_echo_ctx));
+    assert!(!local_exit_allowed(
+        "停止播放",
+        &words,
+        true,
+        LocalExitContext::default()
+    ));
+
+    // TTS playback with near-end speech dominating residual echo (`>= -4 dB`) -> ALLOWED.
+    let tts_dominant_edge = LocalExitContext {
+        media_only: false,
+        post_minus_ref_db: Some(-4.0),
+    };
+    let tts_dominant_loud = LocalExitContext {
+        media_only: false,
+        post_minus_ref_db: Some(-1.2),
+    };
+    assert!(local_exit_allowed(
+        "退下吧",
+        &words,
+        true,
+        tts_dominant_edge
+    ));
+    assert!(local_exit_allowed(
+        "停止播放",
+        &words,
+        true,
+        tts_dominant_loud
+    ));
+    assert!(!local_exit_allowed(
+        "你好高达",
+        &words,
+        true,
+        tts_dominant_loud
+    ));
+
+    // PostRefMarginTracker: loud TTS syllable followed by an inter-word pause +
+    // room reverb tail must NOT fake a positive margin and bypass TTS self-heard guard.
+    let mut tracker = PostRefMarginTracker::default();
+    let m_loud_tts = tracker.observe(true, true, -18.0, -34.0);
+    assert!(m_loud_tts < LOCAL_EXIT_NEAREND_MARGIN_DB);
+    // Next 80 ms block: TTS pauses (ref drops to -55 dBFS), room reverb lingers at -30 dBFS.
+    // Because the 240 ms peak-hold retains -18 dBFS, margin stays -12 dB (< -4 dB)!
+    let m_reverb_tail = tracker.observe(true, true, -55.0, -30.0);
+    assert!(
+        m_reverb_tail < -10.0,
+        "TTS pause + reverb tail must not fake dominance: got {m_reverb_tail:.1} dB"
+    );
+    assert!(!local_exit_allowed(
+        "停止播放",
+        &words,
+        true,
+        LocalExitContext {
+            media_only: false,
+            post_minus_ref_db: Some(m_reverb_tail),
+        }
+    ));
+    // Real user speech shouting over loud TTS (`ref=-20`, `post=-22`) yields `-2 dB >= -4 dB`.
+    let mut tracker2 = PostRefMarginTracker::default();
+    let m_user = tracker2.observe(true, true, -20.0, -22.0);
+    assert!(m_user >= LOCAL_EXIT_NEAREND_MARGIN_DB);
+    assert!(local_exit_allowed(
+        "停止播放",
+        &words,
+        true,
+        LocalExitContext {
+            media_only: false,
+            post_minus_ref_db: Some(m_user),
+        }
+    ));
+}
+
 /// Contract v2 #4: the sensitivity file is what the launcher reads as
 /// `KWS_THRESHOLD`/`KWS_SCORE`; a removed file returns the bundle default.
 #[test]

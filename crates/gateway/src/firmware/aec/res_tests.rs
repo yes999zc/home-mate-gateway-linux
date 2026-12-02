@@ -1215,3 +1215,220 @@ fn adversarial_post_playback_tail_speech_with_dot2_idle_unlocked() {
         "near-end speech during Dot2 post-play tail must pass cleanly (>= -6 dB), got {delta:+.1} dB"
     );
 }
+
+/// Issue #13 RC-2: dual-output STFT-ERB RES invariants:
+/// 1. 0%-CPU bit-exact idle passthrough (`fft_calls == 0`) when `!play_any && tail == 0`.
+/// 2. Half-duplex playback suppresses residual music/reverb/harmonics while preserving near-end
+///    wake speech formants for Zipformer KWS + Silero VAD.
+/// 3. Full-duplex shares a single forward FFT pass (`5` FFTs/20 ms frame = `20` per 80 ms block)
+///    and toggles half <-> full duplex mid-playback without calling `reset()`.
+/// 4. Degraded reference fails closed on S2S (`G_MIN`) without deafening KWS (`1.0`).
+#[test]
+fn dual_mode_half_duplex_kws_and_single_forward_fft_full_duplex() {
+    let mut res = ResidualEchoSuppressor::new();
+    let blk_len = FRAME * 4; // 1280 samples = 80 ms
+    let zeros = vec![0i16; blk_len];
+
+    // 1. Idle passthrough: 0 FFT calls, bit-exact 20 ms delayed copy.
+    let idle_in: Vec<i16> = (0..blk_len)
+        .map(|i| ((i as f32 * 0.13).sin() * 4000.0) as i16)
+        .collect();
+    let mut kws_out = vec![0i16; blk_len];
+    let st_idle =
+        res.process_block_dual(&idle_in, &idle_in, &zeros, false, true, &mut kws_out, None);
+    assert!(!st_idle.active);
+    assert_eq!(st_idle.fft_calls, 0);
+    assert_eq!(res.total_fft_calls(), 0);
+    assert_eq!(&kws_out[FRAME..], &idle_in[..blk_len - FRAME]);
+
+    // 2. Active playback in half-duplex: music residual + harmonics suppressed > 15 dB,
+    //    near-end wake speech preserved within -5 dB.
+    let mut rng = Lcg(0xDEAD_BEEF);
+    let play_blocks = 12usize;
+    let total = play_blocks * blk_len;
+    let ref_f: Vec<f32> = (0..total)
+        .map(|i| {
+            let t = i as f32 / 16000.0;
+            0.12 * (2.0 * PI * 220.0 * t).sin()
+                + 0.08 * (2.0 * PI * 440.0 * t).sin()
+                + 0.06 * rng.next_f32()
+        })
+        .collect();
+    // Near-end speech on blocks 8..11 (formants 700 / 1800 / 3100 Hz at -22 dBFS).
+    let mut near_f = vec![0.0f32; total];
+    let sp_lo = 8 * blk_len;
+    let sp_hi = 11 * blk_len;
+    let voice = formant_voice(
+        sp_lo,
+        sp_hi - sp_lo,
+        &[700.0, 1800.0, 3100.0],
+        &[0.5, 0.35, 0.25],
+        -22.0,
+    );
+    near_f[sp_lo..sp_hi].copy_from_slice(&voice);
+
+    // Linear MDF removed 18 dB of linear echo, leaving residual + 2nd harmonic distortion.
+    let mut pre_f = vec![0.0f32; total];
+    let mut fused_f = vec![0.0f32; total];
+    for i in 0..total {
+        let echo = ref_f[i] * 0.9;
+        let lin_res = echo * 0.125; // -18 dB linear residual
+        let nl = 0.08 * echo * echo;
+        fused_f[i] = lin_res + nl + near_f[i];
+        pre_f[i] = echo + nl + near_f[i];
+    }
+    let ref_i16 = to_i16_slice(&ref_f);
+    let pre_i16 = to_i16_slice(&pre_f);
+    let fused_i16 = to_i16_slice(&fused_f);
+    let near_i16 = to_i16_slice(&near_f);
+
+    let mut kws_all = Vec::with_capacity(total);
+    let mut s2s_all = Vec::with_capacity(total);
+    for b in 0..play_blocks {
+        let lo = b * blk_len;
+        let hi = lo + blk_len;
+        let mut ko = vec![0i16; blk_len];
+        // Blocks 0..6: half-duplex (s2s = None -> 4 FFTs/frame = 16/block).
+        // Blocks 6..12: toggle to full-duplex MID-PLAYBACK without reset() -> 5 FFTs/frame = 20/block.
+        if b < 6 {
+            let st = res.process_block_dual(
+                &fused_i16[lo..hi],
+                &pre_i16[lo..hi],
+                &ref_i16[lo..hi],
+                true,
+                true,
+                &mut ko,
+                None,
+            );
+            assert!(st.active);
+            assert_eq!(st.fft_calls, 16, "half-duplex block must run 4 FFTs/frame");
+            kws_all.extend_from_slice(&ko);
+            s2s_all.extend_from_slice(&ko);
+        } else {
+            let mut so = vec![0i16; blk_len];
+            let st = res.process_block_dual(
+                &fused_i16[lo..hi],
+                &pre_i16[lo..hi],
+                &ref_i16[lo..hi],
+                true,
+                true,
+                &mut ko,
+                Some(&mut so),
+            );
+            assert!(st.active);
+            assert_eq!(
+                st.fft_calls, 20,
+                "full-duplex dual block must share forward FFTs (5 FFTs/frame)"
+            );
+            kws_all.extend_from_slice(&ko);
+            s2s_all.extend_from_slice(&so);
+        }
+    }
+
+    // Pure-echo suppression in half-duplex (blocks 3..6) improves significantly over linear MDF.
+    let lin_echo_db = rms_dbfs(&fused_i16[3 * blk_len..6 * blk_len]);
+    let kws_echo_db = rms_dbfs(&kws_all[3 * blk_len..6 * blk_len]);
+    assert!(
+        lin_echo_db - kws_echo_db >= 14.0,
+        "half-duplex RES must add >= 14 dB echo suppression for KWS: lin={lin_echo_db:.1} kws={kws_echo_db:.1}"
+    );
+    // Strict S2S floor suppresses pure echo even deeper than KWS floor (block 6..8).
+    let s2s_echo_db = rms_dbfs(&s2s_all[6 * blk_len + FRAME..8 * blk_len]);
+    let kws_echo_full_db = rms_dbfs(&kws_all[6 * blk_len + FRAME..8 * blk_len]);
+    assert!(
+        s2s_echo_db <= kws_echo_full_db + 1.0,
+        "S2S floor must be at least as deep as KWS floor: s2s={s2s_echo_db:.1} kws={kws_echo_full_db:.1}"
+    );
+    // Near-end speech passes cleanly through KWS RES during playback (blocks 8..11).
+    let near_in_db = rms_dbfs(&near_i16[sp_lo..sp_hi]);
+    let near_kws_db = rms_dbfs(&kws_all[sp_lo + FRAME..sp_hi]);
+    assert!(
+        near_kws_db - near_in_db >= -5.0,
+        "near-end wake speech over music must pass cleanly to KWS: in={near_in_db:.1} out={near_kws_db:.1}"
+    );
+
+    // 4. Degraded reference during playback: S2S fails closed (~ -36.5 dB), KWS stays audible!
+    let mut ko_deg = vec![0i16; blk_len];
+    let mut so_deg = vec![0i16; blk_len];
+    let lo = 9 * blk_len;
+    let hi = 10 * blk_len;
+    res.process_block_dual(
+        &fused_i16[lo..hi],
+        &pre_i16[lo..hi],
+        &zeros,
+        true,
+        false,
+        &mut ko_deg,
+        Some(&mut so_deg),
+    );
+    let kws_deg_db = rms_dbfs(&ko_deg[FRAME..]);
+    let s2s_deg_db = rms_dbfs(&so_deg[FRAME..]);
+    assert!(
+        kws_deg_db - s2s_deg_db >= 20.0,
+        "degraded ref must fail closed on S2S while keeping KWS audible: kws={kws_deg_db:.1} s2s={s2s_deg_db:.1}"
+    );
+}
+
+/// Regression: toggling half-duplex -> full-duplex mid-playback MUST seed S2S's
+/// OLA tail from frame N-1's KWS tail (not frame N's overwritten future half).
+#[test]
+fn half_to_full_duplex_mid_playback_preserves_ola_phase_continuity() {
+    let mut res = ResidualEchoSuppressor::new();
+    let blk_len = FRAME * 4;
+    let total = blk_len * 6;
+    let zeros = vec![0i16; total];
+    // Pure near-end 1 kHz tone with silent reference: RES stays at unity gain
+    // so any OLA tail mismatch immediately appears as a large waveform error.
+    let tone: Vec<i16> = (0..total)
+        .map(|i| ((2.0 * PI * 1000.0 * i as f32 / 16000.0).sin() * 8000.0) as i16)
+        .collect();
+
+    for b in 0..4 {
+        let lo = b * blk_len;
+        let hi = lo + blk_len;
+        let mut ko = vec![0i16; blk_len];
+        res.process_block_dual(
+            &tone[lo..hi],
+            &tone[lo..hi],
+            &zeros[lo..hi],
+            true,
+            true,
+            &mut ko,
+            None,
+        );
+    }
+
+    // Block 4: toggle half -> full duplex mid-playback without reset().
+    let lo = 4 * blk_len;
+    let hi = lo + blk_len;
+    let mut ko = vec![0i16; blk_len];
+    let mut so = vec![0i16; blk_len];
+    res.process_block_dual(
+        &tone[lo..hi],
+        &tone[lo..hi],
+        &zeros[lo..hi],
+        true,
+        true,
+        &mut ko,
+        Some(&mut so),
+    );
+
+    // First 20 ms (`0..FRAME`) of S2S output uses the handed-off OLA tail and
+    // must match KWS output (and the 20 ms delayed tone) without a click/glitch.
+    let max_diff_kws = (0..FRAME)
+        .map(|i| (so[i] as i32 - ko[i] as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_kws <= 32,
+        "half->full mid-playback OLA tail mismatch on first frame: max |s2s - kws| = {max_diff_kws}"
+    );
+    let max_diff_ref = (0..FRAME)
+        .map(|i| (so[i] as i32 - tone[lo - FRAME + i] as i32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_ref <= 200,
+        "half->full mid-playback waveform error vs delayed tone: max_err = {max_diff_ref}"
+    );
+}
