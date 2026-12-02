@@ -66,14 +66,14 @@ async fn mode_report_emitted_after_hello_ack_and_config_apply_duplex() {
         unreachable!()
     };
     assert_eq!(device, "dot2-d");
-    assert_eq!(duplex.capability, "half");
+    assert_eq!(duplex.capability, "full");
     assert_eq!(duplex.requested, "half");
     assert_eq!(duplex.negotiated, "half");
     assert_eq!(duplex.effective, "half");
     assert_eq!(aec.owner, "device");
     assert_eq!(aec.reference, "absent");
 
-    // 2. ConfigApply(Duplex, full) -> Unsupported receipt + updated ModeReport.
+    // 2. ConfigApply(Duplex, full) -> Active whenever hardware-reference AEC is enabled.
     core.send(&CoreFrame::ConfigApply {
         device: "dot2-d".into(),
         core_node_id: "core-1".into(),
@@ -102,14 +102,14 @@ async fn mode_report_emitted_after_hello_ack_and_config_apply_duplex() {
                 error_code,
                 ..
             } if operation_id == "op-dup-full" => {
-                assert_eq!(status, ConfigReceiptStatus::Unsupported);
-                assert_eq!(error_code.as_deref(), Some("full_duplex_unsupported"));
+                assert_eq!(status, ConfigReceiptStatus::Active);
+                assert_eq!(error_code, None);
                 saw_receipt = true;
             }
             GatewayFrame::ModeReport { duplex, aec, .. } if duplex.requested == "full" => {
-                assert_eq!(duplex.capability, "half");
-                assert_eq!(duplex.negotiated, "half");
-                assert_eq!(duplex.effective, "half");
+                assert_eq!(duplex.capability, "full");
+                assert_eq!(duplex.negotiated, "full");
+                assert_eq!(duplex.effective, "full");
                 assert_eq!(aec.owner, "device");
                 saw_mode = true;
             }
@@ -154,6 +154,68 @@ async fn mode_report_emitted_after_hello_ack_and_config_apply_duplex() {
             }
             _ => {}
         }
+    }
+
+    // 4. Without AEC, full duplex must always be rejected honestly even on dot2.
+    let probes_no_aec = Arc::new(Mutex::new(Probes::default()));
+    let (hw_no_aec, _btn_no_aec) = FakeHardware::new(probes_no_aec);
+    let sd_no_aec = state_dir("audit-mode-report-no-aec");
+    let (core_no_aec, port_no_aec) = spawn_fake_core().await;
+    spawn_firmware(
+        FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port_no_aec}"),
+            state_dir: sd_no_aec,
+            aec: false,
+            boot_health: false,
+            ..Default::default()
+        },
+        Arc::new(hw_no_aec),
+    );
+    handshake_v2(&core_no_aec).await;
+    let boot_no_aec = core_no_aec
+        .until(|f| matches!(f, GatewayFrame::ModeReport { .. }))
+        .await;
+    if let GatewayFrame::ModeReport { duplex, aec, .. } = boot_no_aec {
+        assert_eq!(duplex.capability, "half");
+        assert_eq!(duplex.effective, "half");
+        assert_eq!(aec.owner, "none");
+    } else {
+        unreachable!();
+    }
+    core_no_aec
+        .send(&CoreFrame::ConfigApply {
+            device: "dot2-d".into(),
+            core_node_id: "core-1".into(),
+            data_epoch: 1,
+            application_id: "app-dup-no-aec".into(),
+            operation_id: "op-dup-no-aec".into(),
+            desired_revision: 1,
+            block_generation: 1,
+            block: ConfigBlock::Duplex,
+            schema_version: 1,
+            block_hash: "hash-dup-no-aec".into(),
+            expected_gateway_boot_id: None,
+            expected_state_revision: None,
+            capability_fingerprint: None,
+            values: json!({ "duplex_requested": "full" }),
+        })
+        .await;
+    let receipt_no_aec = core_no_aec
+        .until(|f| {
+            matches!(
+                f,
+                GatewayFrame::ConfigReceipt { operation_id, .. } if operation_id == "op-dup-no-aec"
+            )
+        })
+        .await;
+    if let GatewayFrame::ConfigReceipt {
+        status, error_code, ..
+    } = receipt_no_aec
+    {
+        assert_eq!(status, ConfigReceiptStatus::Unsupported);
+        assert_eq!(error_code.as_deref(), Some("full_duplex_unsupported"));
+    } else {
+        unreachable!();
     }
 }
 

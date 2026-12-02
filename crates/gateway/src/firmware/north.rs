@@ -145,14 +145,42 @@ pub(super) fn handle_kws_retreat(
 }
 
 impl Role {
+    /// Honest hardware duplex capability: boards with active hardware-reference
+    /// Speex AEC (`board-dot2` ch8 dealias or `board-lx06` direct-hw-ref)
+    /// support `"full"` duplex negotiation (always booting in `"half"` by
+    /// default); non-AEC runs stay `"half"`.
+    pub(super) fn duplex_capability(&self) -> &'static str {
+        if self.cfg.aec {
+            "full"
+        } else {
+            "half"
+        }
+    }
+
+    pub(super) fn negotiate_duplex(&self, requested: &str) -> (&'static str, &'static str) {
+        let cap = self.duplex_capability();
+        let effective = if requested == "full" && cap == "full" {
+            "full"
+        } else {
+            "half"
+        };
+        (cap, effective)
+    }
+
     pub(super) fn mode_report_frame(&self, requested: String, effective: String) -> GatewayFrame {
         let (layout, _) = self.mic_layout();
+        let cap = self.duplex_capability();
+        let negotiated = if effective == "full" && cap == "full" {
+            "full"
+        } else {
+            "half"
+        };
         GatewayFrame::ModeReport {
             device: self.cfg.device_id.clone(),
             duplex: DuplexState {
-                capability: "half".into(),
+                capability: cap.into(),
                 requested,
-                negotiated: "half".into(),
+                negotiated: negotiated.into(),
                 effective,
             },
             aec: AecState {
@@ -945,17 +973,14 @@ impl Role {
                 if device != self.cfg.device_id {
                     return Ok(None);
                 }
-                // Honest negotiation: the transport CAN run mic+speaker
-                // concurrently, but product full duplex needs a verified
-                // echo path (v0.2 has none) — capability stays half, and the
-                // near-end local stop reads the EFFECTIVE value (R1g).
+                let (_cap, effective) = self.negotiate_duplex(&duplex_requested);
                 {
                     let mut sh = lock_or_fault(&self.shared, Some(&self.fault), "role.shared");
                     sh.duplex_requested = duplex_requested.clone();
-                    sh.duplex_effective = "half".into();
+                    sh.duplex_effective = effective.into();
                 }
                 let _ =
-                    direct_tx.send_ctrl(self.mode_report_frame(duplex_requested, "half".into()));
+                    direct_tx.send_ctrl(self.mode_report_frame(duplex_requested, effective.into()));
             }
             CoreFrame::MicSession { device, action, .. } => {
                 if device != self.cfg.device_id {

@@ -65,6 +65,52 @@ pub const PREROLL_MS: u64 = 400;
 /// Facts inside the settle window are suppressed (the core has its own
 /// answer-protection period on top; this one rides the DAC clock).
 pub const SETTLE_MS: u64 = 600;
+/// Consecutive verified-silent blocks (3 × 80 ms = 240 ms) required to release
+/// `ref_active` while playback stays open (allows intra-utterance pauses to
+/// open without chattering on brief inter-word gaps).
+const DUPLEX_QUIET_RELEASE_BLOCKS: u8 = 3;
+/// Post-playback tail blocks (4 × 80 ms = 320 ms) after playback ends: covers
+/// Dot2's 171 ms ALSA ring buffer plus ~150 ms room reverb.
+const DUPLEX_TAIL_BLOCKS: u8 = 4;
+/// Shorter reverb tail (2 × 80 ms = 160 ms) after 240 ms of verified DAC
+/// silence while playback remains active.
+const DUPLEX_PAUSE_TAIL_BLOCKS: u8 = 2;
+/// Onset guard (7 × 80 ms = 560 ms, matching `SETTLE_MS = 600 ms`) after
+/// `ref_active` rises before double-talk may open the full-duplex uplink gate.
+/// Covers playback-start AEC relock/settle transients (live LX06 2026-12-02:
+/// echo at 402–564 ms briefly hit `post-ref = -3.2..-6.2 dB`, then settled to
+/// `-13..-24 dB` by 797 ms).
+const DUPLEX_ONSET_GUARD_BLOCKS: u8 = 7;
+/// Consecutive near-end uncorrelated blocks (2 × 80 ms = 160 ms) to confirm
+/// genuine double-talk in full-duplex mode.
+const DUPLEX_DT_CONFIRM_BLOCKS: u8 = 2;
+/// Hangover blocks (12 × 80 ms = 960 ms) kept open after double-talk confirms
+/// so natural pauses inside an interrupting phrase are not clipped.
+const DUPLEX_DT_HANGOVER_BLOCKS: u8 = 12;
+/// Strong post-AEC near-end dominance threshold (`post_db - ref_db >= -4 dB`).
+/// Once AEC has converged (>=15 dB suppression, steady echo sits at -13..-24 dB
+/// below ref), a post-AEC level within 4 dB of (or louder than) the DAC
+/// reference is overwhelmingly near-end speech even on high-power speakers
+/// (e.g. LX06 at 82% volume) where pre-AEC `corr(pre_mic, ref)` can briefly
+/// peak at 0.53–0.68 on voiced syllables while pure echo stays 0.75–0.95.
+const DUPLEX_STRONG_NEAR_END_DB: f32 = -4.0;
+const DUPLEX_STRONG_CORR_BONUS: f32 = 0.25;
+const DUPLEX_STRONG_CORR_CAP: f32 = 0.78;
+
+/// Per-block full-duplex uplink echo gate decision derived from the hardware
+/// DAC reference, AEC convergence, and double-talk correlation guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplexEchoGate {
+    /// True when the uplink block is echo-dominated (or echo-path unverified
+    /// during active playback / reverb tail) and full-duplex S2S should send
+    /// silence instead of forwarding residual echo.
+    pub echo_gated: bool,
+    /// True while DAC reference energy is active (or inside brief quiet
+    /// hysteresis / fail-closed unlocked playback).
+    pub ref_active: bool,
+    /// True when genuine near-end double-talk broke through the gate.
+    pub double_talk: bool,
+}
 
 /// Detector tunables (CLI-overridable for on-device calibration; the
 /// deployed defaults carry the measured values).
@@ -218,6 +264,17 @@ pub struct Detector {
     /// Consecutive echo-only blocks with >= `near_end_margin_db` measured
     /// suppression. The convergence gate (see Config::converged_blocks).
     converged: u32,
+    /// Latched true once the AEC has demonstrated convergence at least once in
+    /// this process lifetime so continuous full-duplex turns stay warm without
+    /// waiting 1 s on every sentence.
+    ever_converged: bool,
+    duplex_converged: u32,
+    duplex_ref_active: bool,
+    duplex_ref_quiet_run: u8,
+    duplex_tail_blocks: u8,
+    duplex_onset_blocks: u8,
+    duplex_dt_run: u8,
+    duplex_dt_hangover: u8,
     not_converged_logged: bool,
     pub counters: Counters,
 }
@@ -241,6 +298,14 @@ impl Detector {
             echo_health: EchoPathHealth::Healthy,
             unlock_logged: false,
             converged: 0,
+            ever_converged: false,
+            duplex_converged: 0,
+            duplex_ref_active: false,
+            duplex_ref_quiet_run: 0,
+            duplex_tail_blocks: 0,
+            duplex_onset_blocks: 0,
+            duplex_dt_run: 0,
+            duplex_dt_hangover: 0,
             not_converged_logged: false,
             counters: Counters::default(),
         }
@@ -456,8 +521,179 @@ impl Detector {
         }
         if ref_db - energy_db >= self.cfg.near_end_margin_db {
             self.converged = self.converged.saturating_add(1);
+            if self.converged >= self.cfg.converged_blocks {
+                self.ever_converged = true;
+            }
         } else {
             self.converged = self.converged.saturating_sub(1);
+        }
+    }
+
+    /// Evaluate the per-block full-duplex uplink echo gate.
+    ///
+    /// Call immediately after [`Detector::process`] on the same 80 ms block so
+    /// the pre-AEC/reference guard rings are already populated for `play_any`.
+    /// When the speaker is playing (or inside its post-play ALSA + reverb
+    /// tail), residual linear-AEC echo is gated (`echo_gated = true`) unless
+    /// hardware-verified double-talk breaks through (`corr < corr_max` and
+    /// `post_db >= ref_db - near_end_margin_db` for two consecutive blocks).
+    pub fn duplex_echo_gate(
+        &mut self,
+        fused: &[i16],
+        ref_blk: &[i16],
+        play_any: bool,
+        ref_locked: bool,
+        now_ms: u64,
+    ) -> DuplexEchoGate {
+        let ref_db = level_db(ref_blk);
+        let post_db = level_db(fused);
+        let healthy = ref_locked && self.echo_health == EchoPathHealth::Healthy;
+
+        let ref_active = if !play_any {
+            self.duplex_ref_quiet_run = 0;
+            false
+        } else if !healthy {
+            // Fail closed while DAC playback is live and the reference is not
+            // verified locked (e.g. post-flush coasting zeros or relock).
+            self.duplex_ref_quiet_run = 0;
+            true
+        } else if ref_db.is_finite() && ref_db >= self.cfg.ref_floor_db {
+            self.duplex_ref_quiet_run = 0;
+            true
+        } else if self.duplex_ref_active {
+            self.duplex_ref_quiet_run = self.duplex_ref_quiet_run.saturating_add(1);
+            self.duplex_ref_quiet_run < DUPLEX_QUIET_RELEASE_BLOCKS
+        } else {
+            false
+        };
+
+        if !self.duplex_ref_active && ref_active {
+            self.duplex_onset_blocks = 0;
+            self.duplex_dt_run = 0;
+            self.duplex_dt_hangover = 0;
+            self.duplex_tail_blocks = 0;
+        } else if self.duplex_ref_active && !ref_active {
+            self.duplex_tail_blocks = if play_any {
+                DUPLEX_PAUSE_TAIL_BLOCKS
+            } else {
+                DUPLEX_TAIL_BLOCKS
+            };
+            self.duplex_onset_blocks = 0;
+            self.duplex_dt_run = 0;
+        }
+        self.duplex_ref_active = ref_active;
+
+        if ref_active {
+            self.duplex_onset_blocks = self.duplex_onset_blocks.saturating_add(1);
+            if !healthy {
+                self.duplex_dt_run = 0;
+                self.duplex_dt_hangover = 0;
+                return DuplexEchoGate {
+                    echo_gated: true,
+                    ref_active: true,
+                    double_talk: false,
+                };
+            }
+
+            let ref_loud = ref_db.is_finite() && ref_db >= self.cfg.ref_floor_db;
+            if ref_loud && post_db.is_finite() && post_db >= MIN_VALID_DB {
+                if ref_db - post_db >= self.cfg.near_end_margin_db {
+                    self.duplex_converged = self.duplex_converged.saturating_add(1);
+                    if self.duplex_converged >= self.cfg.converged_blocks {
+                        self.ever_converged = true;
+                    }
+                } else if self.duplex_dt_run == 0 && self.duplex_dt_hangover == 0 {
+                    self.duplex_converged = self.duplex_converged.saturating_sub(1);
+                }
+            }
+
+            let converged_ok = self.cfg.converged_blocks == 0
+                || self.ever_converged
+                || self.converged >= self.cfg.converged_blocks;
+            let rel_db = post_db - ref_db;
+            let energy_candidate = ref_loud
+                && post_db.is_finite()
+                && post_db >= self.cfg.onset_db
+                && rel_db >= -self.cfg.near_end_margin_db;
+            let mut dt_hit = false;
+            if converged_ok
+                && self.duplex_onset_blocks > DUPLEX_ONSET_GUARD_BLOCKS
+                && energy_candidate
+            {
+                let corr = if now_ms > 0 && self.counters.last_corr_ms == now_ms {
+                    self.counters.last_corr
+                } else {
+                    self.guard_corr(now_ms)
+                };
+                // Tier A: standard uncorrelated near-end (`corr < corr_max`).
+                // Tier B: strong post-AEC near-end dominance (`post - ref >= -4 dB`,
+                // +9..20 dB above converged echo) relaxes the pre-AEC correlation
+                // ceiling to `min(corr_max + 0.25, 0.78)` so large-speaker boards
+                // (e.g. LX06 at 82% vol) do not reset `duplex_dt_run` on voiced
+                // pre-AEC echo peaks while pure echo (0.80–0.95) stays gated.
+                let corr_limit = if rel_db >= DUPLEX_STRONG_NEAR_END_DB {
+                    (self.cfg.corr_max + DUPLEX_STRONG_CORR_BONUS).min(DUPLEX_STRONG_CORR_CAP)
+                } else {
+                    self.cfg.corr_max
+                };
+                if corr < corr_limit {
+                    self.duplex_dt_run = self.duplex_dt_run.saturating_add(1);
+                    if self.duplex_dt_run >= DUPLEX_DT_CONFIRM_BLOCKS {
+                        self.duplex_dt_hangover = DUPLEX_DT_HANGOVER_BLOCKS;
+                        dt_hit = true;
+                    }
+                } else {
+                    self.duplex_dt_run = 0;
+                }
+            } else {
+                self.duplex_dt_run = 0;
+            }
+
+            if dt_hit {
+                return DuplexEchoGate {
+                    echo_gated: false,
+                    ref_active: true,
+                    double_talk: true,
+                };
+            }
+            if self.duplex_dt_hangover > 0 {
+                self.duplex_dt_hangover -= 1;
+                return DuplexEchoGate {
+                    echo_gated: false,
+                    ref_active: true,
+                    double_talk: true,
+                };
+            }
+            return DuplexEchoGate {
+                echo_gated: true,
+                ref_active: true,
+                double_talk: false,
+            };
+        }
+
+        if self.duplex_tail_blocks > 0 {
+            self.duplex_tail_blocks -= 1;
+            if self.duplex_dt_hangover > 0 {
+                self.duplex_dt_hangover -= 1;
+                return DuplexEchoGate {
+                    echo_gated: false,
+                    ref_active: false,
+                    double_talk: true,
+                };
+            }
+            return DuplexEchoGate {
+                echo_gated: true,
+                ref_active: false,
+                double_talk: false,
+            };
+        }
+
+        self.duplex_dt_run = 0;
+        self.duplex_dt_hangover = 0;
+        DuplexEchoGate {
+            echo_gated: false,
+            ref_active: false,
+            double_talk: false,
         }
     }
 
@@ -1085,5 +1321,208 @@ mod tests {
         assert_eq!(d.guard_now(t(5)), 1.0);
         d.set_echo_health(EchoPathHealth::Unknown);
         assert_eq!(d.guard_now(t(6)), 1.0);
+    }
+
+    #[test]
+    fn duplex_echo_gate_idle_and_unlocked_fail_closed() {
+        let mut d = Detector::new(Config::default());
+        let quiet = vec![0i16; 1280];
+        let loud = sine(500.0, 80, 12000.0, 0.0);
+
+        // Idle: open.
+        d.set_ref_locked(true);
+        d.set_echo_health(EchoPathHealth::Healthy);
+        let g = d.duplex_echo_gate(&quiet, &quiet, false, true, t(0));
+        assert_eq!(
+            g,
+            DuplexEchoGate {
+                echo_gated: false,
+                ref_active: false,
+                double_talk: false
+            }
+        );
+
+        // Active playback with unlocked reference (even if coasted ref is zeros): fail closed.
+        d.set_ref_locked(false);
+        let g_unlocked = d.duplex_echo_gate(&loud, &quiet, true, false, t(1));
+        assert!(g_unlocked.echo_gated);
+        assert!(g_unlocked.ref_active);
+        assert!(!g_unlocked.double_talk);
+    }
+
+    #[test]
+    fn duplex_echo_gate_gates_pure_echo_and_holds_320ms_tail() {
+        let mut d = Detector::new(Config::default());
+        let ref_sig = sine(400.0, 80, 14000.0, 0.0);
+        // Residual echo 20 dB below reference (-20 dB relative -> converged echo).
+        let echo_res = sine(400.0, 80, 1400.0, 0.0);
+        let quiet = vec![0i16; 1280];
+
+        d.set_ref_locked(true);
+        d.set_echo_health(EchoPathHealth::Healthy);
+        for i in 0..10 {
+            let _ = d.process(&echo_res, &ref_sig, &ref_sig, true, true, t(i));
+            let g = d.duplex_echo_gate(&echo_res, &ref_sig, true, true, t(i));
+            assert!(g.echo_gated, "pure echo block {i} must stay gated");
+            assert!(g.ref_active);
+            assert!(!g.double_talk);
+        }
+
+        // Playback stops: must hold 4 blocks (320 ms) of tail, then open on 5th.
+        for i in 0..4 {
+            let ts = t(10 + i);
+            let _ = d.process(&quiet, &quiet, &quiet, false, false, ts);
+            let g = d.duplex_echo_gate(&quiet, &quiet, false, true, ts);
+            assert!(g.echo_gated, "tail block {i} must remain gated");
+            assert!(!g.ref_active);
+        }
+        let g_open = d.duplex_echo_gate(&quiet, &quiet, false, true, t(14));
+        assert!(!g_open.echo_gated, "gate must open after 320 ms tail");
+        assert!(!g_open.ref_active);
+    }
+
+    #[test]
+    fn duplex_echo_gate_opens_on_double_talk_with_hangover_and_mid_utterance_pause() {
+        let mut d = Detector::new(Config::default());
+        let mut rng_ref = Rng(101);
+        let mut rng_speech = Rng(202);
+        let mut mk_ref = || -> Vec<i16> {
+            (0..1280)
+                .map(|_| (rng_ref.next() * 24000.0) as i16)
+                .collect()
+        };
+        let mut mk_speech = || -> Vec<i16> {
+            (0..1280)
+                .map(|_| (rng_speech.next() * 18000.0) as i16)
+                .collect()
+        };
+        let quiet = vec![0i16; 1280];
+
+        d.set_ref_locked(true);
+        d.set_echo_health(EchoPathHealth::Healthy);
+        // 1. Converge on 7 echo-only blocks (covers 7-block onset guard + 5 converged blocks).
+        for i in 0..7 {
+            let r = mk_ref();
+            let res: Vec<i16> = r.iter().map(|&s| s / 10).collect(); // -20 dB residual
+            let _ = d.process(&res, &r, &r, true, true, t(i));
+            let g = d.duplex_echo_gate(&res, &r, true, true, t(i));
+            assert!(g.echo_gated, "converging echo block {i} must be gated");
+        }
+        assert!(d.ever_converged);
+
+        // 2. Genuine uncorrelated near-end speech over playback opens on 2nd block.
+        let mut opened = false;
+        for i in 7..10 {
+            let r = mk_ref();
+            let sp = mk_speech();
+            let pre: Vec<i16> = r
+                .iter()
+                .zip(sp.iter())
+                .map(|(&a, &b)| (a / 3).saturating_add(b))
+                .collect();
+            let _ = d.process(&sp, &pre, &r, true, true, t(i));
+            let g = d.duplex_echo_gate(&sp, &r, true, true, t(i));
+            if !g.echo_gated && g.double_talk {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "confirmed double-talk must open duplex echo gate");
+
+        // 3. Syllable pause right after double-talk stays open during hangover (12 blocks = 960 ms).
+        for i in 11..23 {
+            let r = mk_ref();
+            let res: Vec<i16> = r.iter().map(|&s| s / 10).collect();
+            let _ = d.process(&res, &r, &r, true, true, t(i));
+            let g = d.duplex_echo_gate(&res, &r, true, true, t(i));
+            assert!(
+                !g.echo_gated && g.double_talk,
+                "hangover block {i} must stay open"
+            );
+        }
+        // Hangover expired -> back to gated on pure echo.
+        let r_after = mk_ref();
+        let res_after: Vec<i16> = r_after.iter().map(|&s| s / 10).collect();
+        let _ = d.process(&res_after, &r_after, &r_after, true, true, t(23));
+        let g_reg = d.duplex_echo_gate(&res_after, &r_after, true, true, t(23));
+        assert!(
+            g_reg.echo_gated,
+            "gate must re-close after hangover expires"
+        );
+
+        // 4. Mid-utterance pause (verified locked DAC silence while play_any=true):
+        // 2 quiet hysteresis blocks + 2 pause-tail blocks (320 ms total), then open.
+        for i in 24..28 {
+            let _ = d.process(&quiet, &quiet, &quiet, true, true, t(i));
+            let g = d.duplex_echo_gate(&quiet, &quiet, true, true, t(i));
+            assert!(g.echo_gated, "pause release/tail block {i} still gated");
+        }
+        let _ = d.process(&quiet, &quiet, &quiet, true, true, t(28));
+        let g_pause_open = d.duplex_echo_gate(&quiet, &quiet, true, true, t(28));
+        assert!(
+            !g_pause_open.echo_gated && !g_pause_open.ref_active,
+            "mid-utterance verified silence must open gate"
+        );
+    }
+
+    #[test]
+    fn duplex_echo_gate_opens_on_lx06_strong_near_end_with_moderate_pre_aec_corr() {
+        // Reproduces live LX06 82% volume measurements (2026-12-02):
+        // - Echo-only after 560 ms settle: post - ref = -13..-24 dB, corr = 0.63..0.95 -> gated
+        // - User barge-in: post - ref = +1..+9 dB, but pre-AEC corr briefly hits 0.54..0.68
+        //   because the large LX06 speaker dominates pre_mic on voiced peaks.
+        let mut d = Detector::new(Config::default());
+        let mut rng_ref = Rng(303);
+        let mut rng_speech = Rng(404);
+        let mut mk_ref = || -> Vec<i16> {
+            (0..1280)
+                .map(|_| (rng_ref.next() * 4000.0) as i16) // ~ -24 dBFS
+                .collect()
+        };
+        let mut mk_speech = || -> Vec<i16> {
+            (0..1280)
+                .map(|_| (rng_speech.next() * 7000.0) as i16) // ~ -19 dBFS (+5 dB over ref)
+                .collect()
+        };
+
+        d.set_ref_locked(true);
+        d.set_echo_health(EchoPathHealth::Healthy);
+        // Converge on 7 echo-only blocks (560 ms onset guard + 5 converged blocks).
+        for i in 0..7 {
+            let r = mk_ref();
+            let res: Vec<i16> = r.iter().map(|&s| s / 8).collect(); // -18 dB residual
+            let _ = d.process(&res, &r, &r, false, true, t(i));
+            let g = d.duplex_echo_gate(&res, &r, true, true, t(i));
+            assert!(g.echo_gated, "echo-only block {i} must remain gated");
+        }
+        assert!(d.ever_converged);
+
+        // Strong near-end speech where pre_mic still has heavy echo (~0.62 corr with ref):
+        // pre = 0.85 * ref + 0.55 * speech -> corr(pre, ref) ~ 0.62 (> 0.50, < 0.75).
+        let mut opened = false;
+        for i in 7..10 {
+            let r = mk_ref();
+            let sp = mk_speech();
+            let pre: Vec<i16> = r
+                .iter()
+                .zip(sp.iter())
+                .map(|(&a, &b)| ((a as f32 * 0.85) + (b as f32 * 0.55)) as i16)
+                .collect();
+            let _ = d.process(&sp, &pre, &r, false, true, t(i));
+            let corr = d.guard_now(t(i));
+            assert!(
+                corr > 0.50 && corr < 0.75,
+                "fixture should model LX06 moderate pre-AEC corr (0.50..0.75), got {corr:.3}"
+            );
+            let g = d.duplex_echo_gate(&sp, &r, true, true, t(i));
+            if !g.echo_gated && g.double_talk {
+                opened = true;
+                break;
+            }
+        }
+        assert!(
+            opened,
+            "strong post-AEC near-end (+5 dB over ref) with moderate pre-AEC corr must open gate"
+        );
     }
 }

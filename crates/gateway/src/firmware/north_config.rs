@@ -339,7 +339,7 @@ impl Role {
                 },
                 ConfigBlock::Duplex => match config_journal::validate_duplex(&values) {
                     Ok(v) => {
-                        if v.duplex_requested == "full" {
+                        if v.duplex_requested == "full" && self.duplex_capability() != "full" {
                             blockers.push("full_duplex_unsupported".into());
                         }
                         Some(v.normalized)
@@ -1079,19 +1079,20 @@ impl Role {
                         return;
                     }
                 };
+                let (cap, effective) = self.negotiate_duplex(&v.duplex_requested);
                 {
                     let mut sh =
                         lock_or_fault(&self.shared, Some(&self.fault), "config_apply.duplex");
                     sh.duplex_requested = v.duplex_requested.clone();
-                    sh.duplex_effective = "half".into();
+                    sh.duplex_effective = effective.into();
                 }
                 let active_vals = serde_json::json!({
-                    "capability": "half",
+                    "capability": cap,
                     "requested": v.duplex_requested,
-                    "negotiated": "half",
-                    "effective": "half",
+                    "negotiated": effective,
+                    "effective": effective,
                 });
-                let (status, error_code) = if v.duplex_requested == "full" {
+                let (status, error_code) = if v.duplex_requested == "full" && effective != "full" {
                     (
                         ConfigReceiptStatus::Unsupported,
                         Some("full_duplex_unsupported".into()),
@@ -1111,8 +1112,8 @@ impl Role {
                     false,
                 );
                 self.record_and_send_receipt(r, Some(active_vals), direct_tx);
-                let _ =
-                    direct_tx.send_ctrl(self.mode_report_frame(v.duplex_requested, "half".into()));
+                let _ = direct_tx
+                    .send_ctrl(self.mode_report_frame(v.duplex_requested, effective.into()));
             }
             ConfigBlock::Acoustics => {
                 let v = match config_journal::validate_acoustics(&values) {

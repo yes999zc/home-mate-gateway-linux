@@ -490,6 +490,7 @@ pub(super) fn capture_thread(
             .update_echo_health(block_ref_locked, play_any, now_mono);
         let mut barge_fired = false;
         let mut raw_corr: Option<f32> = None;
+        let mut echo_gated: Option<bool> = None;
         if let (Some(det), Some((pre_mic, ref_blk, ref_lock_all))) =
             (barge.as_ref(), barge_ctx.as_ref())
         {
@@ -509,25 +510,6 @@ pub(super) fn capture_thread(
             let mut det = det.lock().unwrap();
             det.set_ref_locked(ref_locked);
             det.set_echo_health(echo_health);
-            // Calibration stat line (opt-in): the full corr/energy
-            // distribution while voice plays, not just the onset samples
-            // the guard/fire lines carry. `voice_ms` lets the analysis
-            // split the TTS-onset transient from steady-state echo.
-            if cfg.barge_in_stats > 0
-                && voice_live
-                && now.saturating_sub(barge_stat_at) >= cfg.barge_in_stats
-            {
-                barge_stat_at = now;
-                let corr = det.guard_now(now);
-                let voice_ms = now.saturating_sub(barge_voice_since.unwrap_or(now));
-                fwlog!(
-                    "[barge-in] stat corr={corr:.3} energy={:.1} ref={:.1} voice_ms={voice_ms} settle={} lock={}",
-                    bargein::level_db(&block),
-                    bargein::level_db(ref_blk),
-                    if voice_ms < cfg.barge_in_settle { 1 } else { 0 },
-                    if ref_locked { 1 } else { 0 }
-                );
-            }
             match det.process(
                 &block,
                 pre_mic,
@@ -605,7 +587,8 @@ pub(super) fn capture_thread(
                         let trusted = *ref_lock_all && residual_db > -15.0;
                         let task = sh.active[0].as_ref().map(|(t, _)| t.clone());
                         let fresh = voice_ms >= cfg.barge_in_protect;
-                        let duplex_full = sh.duplex_effective == "full";
+                        let duplex_full =
+                            sh.duplex_effective == "full" && sh.local_barge_stop_enabled;
                         let allowed = local_stop_allowed(
                             sh.play_live[0],
                             duplex_full,
@@ -672,6 +655,31 @@ pub(super) fn capture_thread(
                     });
                 }
             }
+            // Calibration stat line (opt-in): run AFTER `det.process` so the
+            // guard rings already include the current 80 ms block and cached
+            // correlation matches this block's samples.
+            if cfg.barge_in_stats > 0
+                && voice_live
+                && now.saturating_sub(barge_stat_at) >= cfg.barge_in_stats
+            {
+                barge_stat_at = now;
+                let corr = det.guard_now(now);
+                let voice_ms = now.saturating_sub(barge_voice_since.unwrap_or(now));
+                fwlog!(
+                    "[barge-in] stat corr={corr:.3} energy={:.1} ref={:.1} voice_ms={voice_ms} settle={} lock={}",
+                    bargein::level_db(&block),
+                    bargein::level_db(ref_blk),
+                    if voice_ms < cfg.barge_in_settle { 1 } else { 0 },
+                    if ref_locked { 1 } else { 0 }
+                );
+            }
+            // Emit `echo_gated` whenever hardware-reference AEC is active
+            // (`duplex_capability() == "full"` on both Dot2 and LX06);
+            // non-AEC runs keep `echo_gated = None` (omitted on wire).
+            if cfg.aec {
+                let gate = det.duplex_echo_gate(&block, ref_blk, play_any, ref_locked, now);
+                echo_gated = Some(gate.echo_gated);
+            }
             if raw_corr.is_none() && play_any {
                 raw_corr = Some(det.counters.last_corr);
             }
@@ -733,6 +741,7 @@ pub(super) fn capture_thread(
             },
             vad_speech,
             vad_prob: None,
+            echo_gated,
         });
     }
 }

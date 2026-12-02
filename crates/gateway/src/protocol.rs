@@ -353,6 +353,12 @@ pub enum GatewayFrame {
         vad_speech: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vad_prob: Option<f32>,
+        /// Optional gateway-side hardware-reference echo gate decision for
+        /// full-duplex S2S uplink (`Some(true)` = echo-dominated or unverified
+        /// playback/reverb tail; `Some(false)` = clean idle or confirmed
+        /// near-end double-talk; omitted on boards without AEC reference).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo_gated: Option<bool>,
     },
     /// v0.2: achieved mic-session state (answer to mic_session + honest
     /// transitions when the southbound device drops).

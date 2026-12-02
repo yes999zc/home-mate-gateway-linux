@@ -43,6 +43,10 @@ struct Inner {
     locked: bool,
     pos: i64, // output index of the next ch8 sample, when locked
     ever_locked: bool,
+    /// True only while `pos` belongs to the current unbroken DAC timeline.
+    /// Cleared on `on_dac_drop()` so an unmatched onset after `snd_pcm_drop`
+    /// outputs zeros instead of coasting through discarded pre-flush audio.
+    coast_valid: bool,
     misses: u32,
     skip: u32,
     fir: Vec<f64>,
@@ -88,7 +92,7 @@ fn coast_or_zeros(inner: &mut Inner, ring: &Mutex<Ring>, n: usize) -> Vec<i16> {
         buf: &ring.buf,
         head: ring.head,
     };
-    if inner.ever_locked && n > 0 && w.fits(inner.pos, n) {
+    if inner.coast_valid && n > 0 && w.fits(inner.pos, n) {
         copy_span(inner, &w, inner.pos, n);
         inner.pos += 3 * n as i64;
         filter(&inner.fir, &inner.span, n)
@@ -205,6 +209,7 @@ impl Dealias {
                 locked: false,
                 pos: 0,
                 ever_locked: false,
+                coast_valid: false,
                 misses: 0,
                 skip: 0,
                 fir,
@@ -339,6 +344,7 @@ impl Dealias {
             fwlog!("[aec] de-aliased reference locked to the output");
         }
         inner.locked = true;
+        inner.coast_valid = true;
         let ring = self.ring.lock().unwrap();
         let w = Window {
             buf: &ring.buf,
@@ -355,10 +361,13 @@ impl Dealias {
     /// Playback side: the DAC ring buffer was flushed (`snd_pcm_drop`), so
     /// samples buffered ahead of the current `pos` will never reach ch8.
     /// Unlock cleanly without counting a loss or triggering backoff so the
-    /// next non-zero reference block resyncs immediately from `ring.head`.
+    /// next non-zero reference block resyncs immediately from `ring.head`,
+    /// and invalidate coasting so soft post-flush onset blocks never replay
+    /// discarded pre-flush audio into Speex.
     pub fn on_dac_drop(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.locked = false;
+        inner.coast_valid = false;
         inner.misses = 0;
         inner.skip = 0;
     }
@@ -635,5 +644,66 @@ mod tests {
         let silence = d.clean(&[0; 320]);
         assert_eq!(silence.state, LockState::Locked);
         assert_eq!(d.inner.lock().unwrap().pos, 2220);
+    }
+
+    #[test]
+    fn on_dac_drop_invalidates_coast_so_pre_flush_audio_never_poisons_speex() {
+        let d = Dealias::new();
+        let mut rng = 0x5EED_CAFEu64;
+        let mut next = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as i32 % 18000) as i16
+        };
+        // Feed loud utterance A into the output ring (enough for lock + plenty
+        // of buffered pre-flush audio ahead of `pos`).
+        let mut utt_a = vec![0i16; 2 * 9600];
+        for pair in utt_a.as_chunks_mut::<2>().0 {
+            let s = next();
+            pair.copy_from_slice(&[s, s]);
+        }
+        d.feed(&utt_a);
+
+        // Lock near the start of utterance A so `pos` points squarely into
+        // buffered pre-flush audio that still sits inside the ring.
+        let n = 320usize;
+        let start_a = 300usize;
+        let ch8_a: Vec<i16> = (0..n).map(|i| utt_a[2 * (start_a + 3 * i)]).collect();
+        let locked_a = d.clean(&ch8_a);
+        assert_eq!(locked_a.state, LockState::Locked);
+
+        // Playback flushes the DAC (`snd_pcm_drop`): remaining pre-flush samples
+        // of utterance A will never leave the speaker.
+        d.on_dac_drop();
+
+        // A soft onset of utterance B arrives with fewer than MIN_MATCH (64)
+        // non-silent samples, so `search()` fails. `coast_or_zeros()` must NOT
+        // coast through the discarded pre-flush utterance A audio.
+        let mut soft_onset = vec![0i16; n];
+        for s in soft_onset.iter_mut().take(20) {
+            *s = 200;
+        }
+        let degraded = d.clean(&soft_onset);
+        assert_eq!(degraded.state, LockState::Degraded);
+        assert!(
+            degraded.samples.iter().all(|&s| s == 0),
+            "post-flush unmatched onset must output zeros, never discarded pre-flush audio"
+        );
+
+        // Once loud utterance B reaches ch8, dealias relocks cleanly on the
+        // first full block without counting a loss.
+        let mut utt_b = vec![0i16; 2 * 4800];
+        for pair in utt_b.as_chunks_mut::<2>().0 {
+            let s = next();
+            pair.copy_from_slice(&[s, s]);
+        }
+        d.feed(&utt_b);
+        let ch8_b: Vec<i16> = (0..n).map(|i| utt_b[2 * (300 + 3 * i)]).collect();
+        let relocked = d.clean(&ch8_b);
+        assert_eq!(relocked.state, LockState::Locked);
+        assert!(relocked.samples.iter().any(|&s| s != 0));
+        let st = d.stats();
+        assert!(st.locked);
+        assert_eq!(st.losses, 0);
+        assert_eq!(st.relocks, 1);
     }
 }

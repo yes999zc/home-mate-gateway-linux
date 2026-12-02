@@ -54,6 +54,7 @@ fn audio() -> GatewayFrame {
         layout: "mono".into(),
         vad_speech: None,
         vad_prob: None,
+        echo_gated: None,
     }
 }
 fn decoded(entry: &Entry) -> serde_json::Value {

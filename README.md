@@ -41,7 +41,7 @@ This repository is the **Linux Embedded Multi-Board Hardware Gateway** in the un
 **Strict Hardware & Acoustic Isolation**:
 - `hm-core` never embeds board drivers; Linux speakers live behind the `Hardware` trait, `DeviceProfile`, and Cargo board feature flags (`board-dot2`, `board-lx06`) with zero cross-board binary bloat.
 - **Per-family KWS isolation & `config_apply_v2`**: Hardware families are isolated cleanly so tuning one room never breaks another — **LX06** (`0.20 / 2.50`) and **Android** (`0.22 / 3.00`) carry dedicated hardware-class defaults, while **Dot2** ships with code/sidecar default `0.25 / 3.00` (and calibrated Dot2 field baseline `0.32 / 2.50`). Runtime KWS/EQ/LED/acoustics updates flow over Northbound **`config_apply_v2`** with deferred KWS reload receipts (`Persisted` -> `Active` only after `hm-kws` reports `ready`, 20 s monotonic timeout). Physical unit acoustics (volume cap, mix levels, VAD thresholds) are calibrated per unit and never copied across devices.
-- **Responsive Voice Pipeline**: Supports oneshot `wake_dur_ms` command slicing, wake-ack tail bridging, deterministic local reflex exit (`退下吧` / `停止播放` — emits `LocalExitFlushed` strictly before the retreat `Keyword` frame when playback is active), and mid-playback wake-word interruption (everyday default is half-duplex; Full-Duplex is in active development).
+- **Responsive Voice Pipeline & Full-Duplex Hardware-AEC Echo Gate (`v0.1.0`)**: Supports oneshot `wake_dur_ms` command slicing, wake-ack tail bridging, deterministic local reflex exit (`退下吧` / `停止播放` — emits `LocalExitFlushed` strictly before the retreat `Keyword` frame when playback is active), mid-playback wake-word interruption, and **on-demand Full-Duplex S2S negotiation (`capability = "full"`)** on both **Echo Dot 2** and **Xiaomi LX06 256 MB** when hardware-reference AEC is active — emitting per-block `audio_chunk.echo_gated` with onset guard, Tier A/B double-talk detection, hangover, and tail gating for ~19 ms barge-in and zero self-hearing (boot default remains `"half"`).
 
 ---
 
@@ -109,11 +109,11 @@ Runs only `hm-gateway` on the speaker (skipping `hm-core` and `hm-kws`), paired 
 # 1. Start standard FULL Docker hm-core on your NAS/server (HM_GATEWAY_ALLOW_LAN=1; pair token at :8930)
 git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
 
-# 2. Download prebuilt v0.0.57 thin assets (or build via ./tools/pack_lx06_bundle.sh --thin) & install
+# 2. Download prebuilt v0.1.0 thin assets (or build via ./tools/pack_lx06_bundle.sh --thin) & install
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -130,11 +130,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 Kept strictly for experimentation when no NAS/server is available: skips local `hm-kws` and runs **`hm-core --slim` (`HM_VOICE_EVENTS=0`) + `hm-gateway` + `:8930` Web Console** on the speaker (needs `>= 5.5 MiB` free on `/data`). Because `/tmp` is RAM-backed and stock XiaoAi leaves only ~51 MiB available, real 128 MB units frequently suffer memory pressure, high load, and poor wake reliability — **do not expect smooth daily operation**:
 
 ```bash
-# 1. Download prebuilt v0.0.57 main bundle (or build via ./tools/pack_lx06_bundle.sh --standalone-asr)
+# 1. Download prebuilt v0.1.0 main bundle (or build via ./tools/pack_lx06_bundle.sh --standalone-asr)
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.0.57/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz

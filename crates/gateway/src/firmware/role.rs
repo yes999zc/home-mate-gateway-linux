@@ -109,10 +109,16 @@ pub(super) struct Shared {
     /// LED ring physical orientation (#35).
     pub(super) led_orientation: leds::LedOrientation,
     pub(super) duplex_requested: String,
-    /// What the link actually runs (R1g). The firmware's capability is
-    /// honestly `half`, so this stays "half" until a verified full-duplex
-    /// echo path exists; the near-end local stop reads THIS, not the request.
+    /// What the link actually runs. Boot default is always `"half"`.
+    /// On both `board-dot2` and `board-lx06` with hardware-reference AEC enabled,
+    /// the gateway supports `"full"` duplex negotiation (used by on-demand S2S
+    /// realtime chat mode); non-AEC builds stay `"half"`.
     pub(super) duplex_effective: String,
+    /// Explicit opt-in gate for legacy acoustic `bargein.rs` local ALSA flush.
+    /// Defaults to `false` so S2S full-duplex interruption is driven cleanly by
+    /// the realtime S2S model + loopback Core `Stop` (~42 ms) without energy/corr
+    /// self-stop races.
+    pub(super) local_barge_stop_enabled: bool,
     /// Active play per channel: (task_id, expected_ms).
     pub(super) active: [Option<(String, u64)>; 2],
     /// 48k samples actually written to the DAC per channel (voice=0,
@@ -513,6 +519,7 @@ impl Firmware {
                 muted: false,
                 duplex_requested: String::new(),
                 duplex_effective: "half".into(),
+                local_barge_stop_enabled: false,
                 active: [None, None],
                 played: [0, 0],
                 play_epoch: 0,
@@ -746,7 +753,10 @@ impl Firmware {
         // Capture keeps the same correlation source fresh without arming a
         // semantic onset when cfg.barge_in is false.
         let vad_threshold = lock_or_fault(&shared, Some(&fault), "start.shared").vad_threshold;
-        let barge = if cfg.aec && (cfg.barge_in || cfg.kws) {
+        // Whenever hardware-reference AEC is active (`duplex_capability() == "full"`),
+        // create the acoustic guard detector so full-duplex `DuplexEchoGate` is
+        // always available even when half-duplex semantic `--barge-in` is off (e.g. LX06).
+        let barge = if cfg.aec {
             let detector = Arc::new(std::sync::Mutex::new(bargein::Detector::new(
                 bargein::Config {
                     onset_db: vad_threshold,

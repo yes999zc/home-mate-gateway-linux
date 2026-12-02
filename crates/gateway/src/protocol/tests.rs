@@ -478,13 +478,16 @@ fn audio_chunk_vad_fields_are_optional_and_round_trip() {
         GatewayFrame::AudioChunk {
             vad_speech: None,
             vad_prob: None,
+            echo_gated: None,
             ..
         }
     ));
     let wire_legacy = encode_gateway(&decoded).unwrap();
     assert!(
-        !wire_legacy.contains("vad_speech") && !wire_legacy.contains("vad_prob"),
-        "None VAD fields must be omitted on the wire: {wire_legacy}"
+        !wire_legacy.contains("vad_speech")
+            && !wire_legacy.contains("vad_prob")
+            && !wire_legacy.contains("echo_gated"),
+        "None optional AudioChunk fields must be omitted on the wire: {wire_legacy}"
     );
 
     let with_vad = GatewayFrame::AudioChunk {
@@ -498,10 +501,12 @@ fn audio_chunk_vad_fields_are_optional_and_round_trip() {
         layout: "mono".into(),
         vad_speech: Some(true),
         vad_prob: Some(0.87),
+        echo_gated: Some(true),
     };
     let wire = encode_gateway(&with_vad).unwrap();
     assert!(wire.contains(r#""vad_speech":true"#));
     assert!(wire.contains(r#""vad_prob":0.87"#));
+    assert!(wire.contains(r#""echo_gated":true"#));
     let rt = decode_gateway(&wire).expect("vad audio_chunk decodes");
     assert_eq!(rt, with_vad);
 }
