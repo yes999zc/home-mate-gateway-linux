@@ -754,8 +754,8 @@ impl Firmware {
         // semantic onset when cfg.barge_in is false.
         let vad_threshold = lock_or_fault(&shared, Some(&fault), "start.shared").vad_threshold;
         // Whenever hardware-reference AEC is active (`duplex_capability() == "full"`),
-        // create the acoustic guard detector so full-duplex `DuplexEchoGate` is
-        // always available even when half-duplex semantic `--barge-in` is off (e.g. LX06).
+        // create the acoustic guard detector so KWS correlation guard and echo-path
+        // telemetry stay active even when half-duplex semantic `--barge-in` is off (e.g. LX06).
         let barge = if cfg.aec {
             let detector = Arc::new(std::sync::Mutex::new(bargein::Detector::new(
                 bargein::Config {

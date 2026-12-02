@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 pub mod dealias;
 pub mod fusion;
+pub mod res;
 pub mod speex;
 
 /// Capture/uplink rate.

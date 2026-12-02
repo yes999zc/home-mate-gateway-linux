@@ -16,6 +16,7 @@ mod bringup;
 mod capture;
 mod config_apply_v2;
 mod final_audit_regressions;
+mod full_duplex_res;
 mod handshake;
 mod link_faults;
 mod mute;

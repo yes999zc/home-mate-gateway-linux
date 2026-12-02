@@ -353,10 +353,10 @@ pub enum GatewayFrame {
         vad_speech: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vad_prob: Option<f32>,
-        /// Optional gateway-side hardware-reference echo gate decision for
-        /// full-duplex S2S uplink (`Some(true)` = echo-dominated or unverified
-        /// playback/reverb tail; `Some(false)` = clean idle or confirmed
-        /// near-end double-talk; omitted on boards without AEC reference).
+        /// Optional gateway-side full-duplex S2S echo gate status:
+        /// `Some(false)` = continuous healthy AEC/RES uplink (idle or verified-reference
+        /// playback); `Some(true)` = fail-closed during playback with unverified/degraded
+        /// reference; omitted (`None`) in half-duplex or on boards without AEC reference.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         echo_gated: Option<bool>,
     },

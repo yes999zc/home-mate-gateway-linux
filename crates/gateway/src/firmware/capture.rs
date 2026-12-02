@@ -242,14 +242,20 @@ pub(super) fn capture_thread(
     // last stat-line stamp. Only used when --barge-in-stats is on.
     let mut barge_voice_since: Option<u64> = None;
     let mut barge_stat_at: u64 = 0;
-    // R1 self-hearing: the near-end guard must see the SAME array-processed
-    // pre-AEC signal the uplink is built from, not a naive 7-mic average.
+    // R1 self-hearing + full-duplex STFT-ERB RES: both the near-end guard and
+    // the residual echo suppressor must see the SAME array-processed pre-AEC
+    // signal the uplink is built from, not a naive 7-mic average.
     // The average comb-filters the echo across the ring and decorrelates it
     // from the DAC reference (on-device 2026-11-12: echo windows read
     // corr 0.1-0.4 with the average, 0.4-0.9 with the fusion) — which is
     // precisely the "echo looks like a person" failure. Stateful across
     // blocks (33-tap crossover + 1 ms centre alignment).
-    let mut guard_mix = barge.is_some().then(aec::fusion::ArrayMixer::new);
+    let mut guard_mix = pipeline.is_some().then(aec::fusion::ArrayMixer::new);
+    let mut res = pipeline
+        .is_some()
+        .then(aec::res::ResidualEchoSuppressor::new);
+    let mut res_was_full = false;
+    let mut res_log_at: u64 = 0;
     #[cfg(feature = "board-lx06")]
     let uplink_gain = {
         // A measured per-unit mic adjustment affects only mono PCM sent to Core.
@@ -293,6 +299,12 @@ pub(super) fn capture_thread(
                 .update_echo_health(false, playing, kws::mono_ms());
             if let Some(pipe) = pipeline.as_ref() {
                 pipe.invalidate_capture_alignment();
+            }
+            if res_was_full {
+                if let Some(res_proc) = res.as_mut() {
+                    res_proc.reset();
+                }
+                res_was_full = false;
             }
             if let Some(d) = sleep_dur {
                 std::thread::sleep(d);
@@ -351,6 +363,12 @@ pub(super) fn capture_thread(
         // not a software flag somewhere upstream. Capture keeps draining so
         // the stream stays healthy; the frames simply never leave.
         if muted {
+            if res_was_full {
+                if let Some(res_proc) = res.as_mut() {
+                    res_proc.reset();
+                }
+                res_was_full = false;
+            }
             continue;
         }
         // #18: when `north_tx` is None or `mic_on` is false, keep running
@@ -368,7 +386,6 @@ pub(super) fn capture_thread(
         // speakers" from "a person".
         let mut barge_ctx: Option<(Vec<i16>, Vec<i16>, bool)> = None;
         let mut block_ref_locked = false;
-        #[cfg_attr(not(feature = "board-lx06"), allow(unused_mut))]
         let mut block = if let Some(pipe) = pipeline.as_mut() {
             decode_s24_block(&buf, &mut decoded);
             if uplink_active {
@@ -451,11 +468,23 @@ pub(super) fn capture_thread(
                 );
             }
             if !uplink_active {
+                if res_was_full {
+                    if let Some(res_proc) = res.as_mut() {
+                        res_proc.reset();
+                    }
+                    res_was_full = false;
+                }
                 continue;
             }
             fused.clone()
         } else {
             if !uplink_active {
+                if res_was_full {
+                    if let Some(res_proc) = res.as_mut() {
+                        res_proc.reset();
+                    }
+                    res_was_full = false;
+                }
                 continue;
             }
             downmix_block(
@@ -479,9 +508,13 @@ pub(super) fn capture_thread(
         // Semantic barge-in (D/T5) + single acoustic evaluator (W1):
         // update echo-path health first so both barge-in and KWS guard
         // share the same fail-closed truth.
-        let (voice_live, play_any) = {
+        let (voice_live, play_any, duplex_full) = {
             let sh = shared.lock().unwrap_or_else(|e| e.into_inner());
-            (sh.play_live[0], sh.play_live[0] || sh.play_live[1])
+            (
+                sh.play_live[0],
+                sh.play_live[0] || sh.play_live[1],
+                sh.duplex_effective == "full",
+            )
         };
         let now_mono = kws::mono_ms();
         let (echo_health, _) = nearend
@@ -490,7 +523,6 @@ pub(super) fn capture_thread(
             .update_echo_health(block_ref_locked, play_any, now_mono);
         let mut barge_fired = false;
         let mut raw_corr: Option<f32> = None;
-        let mut echo_gated: Option<bool> = None;
         if let (Some(det), Some((pre_mic, ref_blk, ref_lock_all))) =
             (barge.as_ref(), barge_ctx.as_ref())
         {
@@ -638,6 +670,12 @@ pub(super) fn capture_thread(
                         preroll.len()
                     );
                     if !capture_allowed() {
+                        if res_was_full {
+                            if let Some(res_proc) = res.as_mut() {
+                                res_proc.reset();
+                            }
+                            res_was_full = false;
+                        }
                         continue;
                     }
                     tx.send_ctrl(GatewayFrame::BargeIn {
@@ -673,13 +711,6 @@ pub(super) fn capture_thread(
                     if ref_locked { 1 } else { 0 }
                 );
             }
-            // Emit `echo_gated` whenever hardware-reference AEC is active
-            // (`duplex_capability() == "full"` on both Dot2 and LX06);
-            // non-AEC runs keep `echo_gated = None` (omitted on wire).
-            if cfg.aec {
-                let gate = det.duplex_echo_gate(&block, ref_blk, play_any, ref_locked, now);
-                echo_gated = Some(gate.echo_gated);
-            }
             if raw_corr.is_none() && play_any {
                 raw_corr = Some(det.counters.last_corr);
             }
@@ -687,6 +718,12 @@ pub(super) fn capture_thread(
         // Publish current-block health/correlation before exposing its PCM
         // to the asynchronous sidecar reader. A hit cannot race old Healthy.
         if !capture_allowed() {
+            if res_was_full {
+                if let Some(res_proc) = res.as_mut() {
+                    res_proc.reset();
+                }
+                res_was_full = false;
+            }
             continue;
         }
         let eval_out = publish_before_kws(
@@ -718,10 +755,53 @@ pub(super) fn capture_thread(
         // milliseconds of the processing window, so silence starts no later
         // than the current block's edge.
         if !capture_allowed() || shared.lock().unwrap_or_else(|e| e.into_inner()).muted {
+            if res_was_full {
+                if let Some(res_proc) = res.as_mut() {
+                    res_proc.reset();
+                }
+                res_was_full = false;
+            }
             continue;
         }
         use base64::Engine;
         let vad_speech = kws_feed.as_ref().and_then(|f| f.vad_speech());
+        // Full-duplex STFT-ERB Residual Echo Suppressor (RES): runs ONLY on the
+        // S2S uplink PCM after KWS/VAD/nearend/barge-in have observed the linear
+        // post-AEC stream. Healthy full-duplex streams continuously (`echo_gated = Some(false)`);
+        // unverified/degraded echo path during playback fails closed (`echo_gated = Some(true)`).
+        let echo_gated = if cfg.aec && duplex_full {
+            res_was_full = true;
+            let echo_healthy =
+                block_ref_locked && echo_health == crate::protocol::EchoPathHealth::Healthy;
+            if let (Some(res_proc), Some((pre_mic, ref_blk, _))) =
+                (res.as_mut(), barge_ctx.as_ref())
+            {
+                let stats =
+                    res_proc.process_block(&mut block, pre_mic, ref_blk, play_any, echo_healthy);
+                if play_any && now_mono.saturating_sub(res_log_at) >= 2_000 {
+                    res_log_at = now_mono;
+                    fwlog!(
+                        "[aec-res] pre={:.1} lin={:.1} res={:.1} ref={:.1} dBFS erle={:.1} dB gain={:.1} dB healthy={}",
+                        stats.pre_db,
+                        stats.lin_db,
+                        stats.res_db,
+                        stats.ref_db,
+                        stats.erle_total_db,
+                        stats.avg_gain_db,
+                        if echo_healthy { 1 } else { 0 },
+                    );
+                }
+            }
+            Some(play_any && !echo_healthy)
+        } else {
+            if res_was_full {
+                if let Some(res_proc) = res.as_mut() {
+                    res_proc.reset();
+                }
+                res_was_full = false;
+            }
+            None
+        };
         #[cfg(feature = "board-lx06")]
         if uplink_gain > 1.0 && !play_any && vad_speech.is_none() && vendor.is_some() {
             boost_quiet_uplink(&mut block, uplink_gain);

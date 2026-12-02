@@ -41,7 +41,7 @@
 **严格硬件与声学隔离原则**：
 - 核心 `hm-core` 不包含任何硬件驱动分支；Linux 音箱全部通过本仓的 `Hardware` Trait + `DeviceProfile` + Cargo Feature 门控（`board-dot2` / `board-lx06`）适配，不同板卡编译期零冗余。
 - **分硬件家族 KWS 隔离与 `config_apply_v2`**：**LX06**（`0.20 / 2.50`）与 **Android**（`0.22 / 3.00`）自带独立硬件家族默认灵敏度，**Dot2** 代码/侧车默认值为 `0.25 / 3.00`（实机标定生产基线 `0.32 / 2.50`），多房互不污染；运行期 KWS/EQ/LED/声学参数通过北向 **`config_apply_v2`** 协议下发，其中 KWS 采用延迟生效回执（`Persisted` -> 仅在 `hm-kws` 就绪回报后确认 `Active`，20 秒单调时钟超时保护）。单机音量上限、混音比例与 VAD 门限按单台实测保存，不跨机复制。
-- **低延迟语音管线与全双工硬件回声门控（`v0.1.0`）**：支持一语直达 `wake_dur_ms` 精准切片、唤醒应答尾音桥接、确定性本地退出词冲刷（`退下吧` / `停止播放` —— 播放期间严格先发 `LocalExitFlushed` 再发退场 `Keyword` 帧）、播中热词打断，并在 **Echo Dot 2** 与 **小米 LX06 256 MB** 启用硬件参考 AEC 时正式支持 **按需全双工协商（`capability = "full"`）**，逐块上报 `audio_chunk.echo_gated`（起播保护 + Tier A/B 双讲检测 + 尾音保持），实机验收 ~19 ms 播中打断且零自激（开机默认仍为稳定半双工 `"half"`）。
+- **低延迟语音管线与全双工频域 STFT-ERB RES（`v0.1.1`）**：支持一语直达 `wake_dur_ms` 精准切片、唤醒应答尾音桥接、确定性本地退出词冲刷（`退下吧` / `停止播放` —— 播放期间严格先发 `LocalExitFlushed` 再发退场 `Keyword` 帧）、播中热词打断，并在 **Echo Dot 2** 与 **小米 LX06 256 MB** 启用硬件参考 AEC 时正式支持 **按需全双工协商（`capability = "full"`）** —— 全双工上行启用单通道频域 **STFT-ERB 残余回声抑制器（RES）**（总 ERLE 60–71 dB，纯回声压制至 `-74 ~ -78.5 dBFS`，半双工/空闲 0% 额外 CPU），健康回放期间连续直通（`echo_gated = false`）无停顿盲区、随时播中打断且零自激，仅在参考失锁/降级时 fail-closed（`echo_gated = true`）（开机默认仍为稳定半双工 `"half"`）。
 
 ---
 
@@ -100,11 +100,11 @@
 # 1. 在 NAS / 服务器部署标准全量版 Docker hm-core（开启 HM_GATEWAY_ALLOW_LAN=1，并在 :8930 配对令牌）
 git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
 
-# 2. 免编译下载 v0.1.0 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
+# 2. 免编译下载 v0.1.1 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -121,11 +121,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 仅作无 NAS 场景的实验参考：跳过本地 `hm-kws`，在本机运行 **`hm-core --slim`（`HM_VOICE_EVENTS=0`）+ `hm-gateway` + `:8930` 控制台**（`/data` 需 ≥ `5.5 MiB` 空闲）。由于 `/tmp` 是内存盘且原厂小爱后仅剩 ~51 MiB 可用，128 MB 真机极易出现内存吃紧、load 过高和唤醒困难，**不建议当作日常主力方案**：
 
 ```bash
-# 1. 免编译下载 v0.1.0 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
+# 1. 免编译下载 v0.1.1 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.1.1/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
