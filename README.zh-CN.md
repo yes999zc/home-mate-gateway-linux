@@ -34,15 +34,15 @@
 
 | 仓库 | 最新版本 | 定位 | 关系 |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.0) | 核心边缘大脑（`hm-core` 全量版 / `--slim` 精简版 + Vue 3 控制台 + `DisplayImage` 投屏接口 + 家庭主脑委派 + Docker/NAS） | 监听 Northbound v2 TCP `:8932`（音箱本机回环或局域网 NAS Docker） |
-| **`yes999zc/home-mate-gateway-linux`** *（本仓）* | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.0) | Linux 统一多板卡硬件语音网关（Echo Dot 2 & 小米 LX06） | 独占/共享 ALSA、多麦 SpeexDSP AEC、双输出 STFT-ERB RES、离线 KWS 侧车（一语直达与本地退场）、灯环、实体按键与非侵入式守护进程 |
-| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** *（新增）* | [`v0.1.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.0) | 全新 ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸纸墨屏全双工 S2S + `DisplayImage`、CubeBox 1.54 寸、无屏通用） | 通过 UDP `:8933` 自动发现并直连 Core TCP `:8932` |
-| **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.4.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.4.0) | Android 通用自适应 APK（含**全新小瑞像素桌宠**） | 适配带屏音箱、4 寸 86 墙面屏、平板、主力机与废旧安卓手机 |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | 核心边缘大脑（`hm-core` 全量版 / `--slim` 精简版 + Vue 3 控制台 + `DisplayImage` 投屏接口 + 家庭主脑委派 + Docker/NAS） | 监听 Northbound v2 TCP `:8932`（音箱本机回环或局域网 NAS Docker） |
+| **`yes999zc/home-mate-gateway-linux`** *（本仓）* | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Linux 统一多板卡硬件语音网关（Echo Dot 2 & 小米 LX06） | 独占/共享 ALSA、多麦 SpeexDSP AEC、双输出 STFT-ERB RES、离线 KWS 侧车（一语直达与本地退场）、灯环、实体按键与非侵入式守护进程 |
+| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** *（新增）* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | 全新 ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸纸墨屏全双工 S2S + `DisplayImage`、CubeBox 1.54 寸、无屏通用） | 通过 UDP `:8933` 自动发现并直连 Core TCP `:8932` |
+| **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应 APK（含**全新小瑞像素桌宠**） | 适配带屏音箱、4 寸 86 墙面屏、平板、主力机与废旧安卓手机 |
 
 **严格硬件与声学隔离原则**：
 - 核心 `hm-core` 不包含任何硬件驱动分支；Linux 音箱全部通过本仓的 `Hardware` Trait + `DeviceProfile` + Cargo Feature 门控（`board-dot2` / `board-lx06`）适配，不同板卡编译期零冗余。
 - **分硬件家族 KWS 隔离与 `config_apply_v2`**：**LX06**（`0.20 / 2.50`）与 **Android**（`0.22 / 3.00`）自带独立硬件家族默认灵敏度，**Dot2** 代码/侧车默认值为 `0.25 / 3.00`（实机标定生产基线 `0.32 / 2.50`），多房互不污染；运行期 KWS/EQ/LED/声学参数通过北向 **`config_apply_v2`** 协议下发，其中 KWS 采用延迟生效回执（`Persisted` -> 仅在 `hm-kws` 就绪回报后确认 `Active`，20 秒单调时钟超时保护）。单机音量上限、混音比例与 VAD 门限按单台实测保存，不跨机复制。
-- **播歌唤醒与退场根因修复（`v0.2.0` · Issue #13 RC-1..RC-4）+ 全双工频域 STFT-ERB RES**：
+- **播歌唤醒与退场根因修复（`v0.2.1` · Issue #13 RC-1..RC-4）+ 全双工频域 STFT-ERB RES**：
   - **RC-1（`lx06.rs`）**：修正 LX06 采音参考通道增益/对齐问题，播放音乐期间完整保留近端人声高频辅音与齿音，避免线性 AEC 被参考过驱压垮。
   - **RC-2（`aec/res.rs`, `capture.rs`）**：单 FFT 双输出频域 **STFT-ERB 残余回声抑制器（RES）** 在**半双工播歌期间同步生效**（在线性 AEC 基础上额外提供约 `24 dB` 残余音乐/混响/谐波压制，同时保真送入 `hm-kws` 与 Silero VAD 的人声唤醒辅音），并在半双工切全双工时无损保留 OLA 尾帧。
   - **RC-3（`aec/mod.rs`, `capture.rs`）**：为 `direct_clean_ref` 板卡增加连续静默参考块看门狗，避免音乐短暂休止符误判 AEC 参考失效。
@@ -106,11 +106,11 @@
 # 1. 在 NAS / 服务器部署标准全量版 Docker hm-core（开启 HM_GATEWAY_ALLOW_LAN=1，并在 :8930 配对令牌）
 git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
 
-# 2. 免编译下载 v0.2.0 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
+# 2. 免编译下载 v0.2.1 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.1/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -127,11 +127,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 仅作无 NAS 场景的实验参考：跳过本地 `hm-kws`，在本机运行 **`hm-core --slim`（`HM_VOICE_EVENTS=0`）+ `hm-gateway` + `:8930` 控制台**（`/data` 需 ≥ `5.5 MiB` 空闲）。由于 `/tmp` 是内存盘且原厂小爱后仅剩 ~51 MiB 可用，128 MB 真机极易出现内存吃紧、load 过高和唤醒困难，**不建议当作日常主力方案**：
 
 ```bash
-# 1. 免编译下载 v0.2.0 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
+# 1. 免编译下载 v0.2.1 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.0/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.1/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz

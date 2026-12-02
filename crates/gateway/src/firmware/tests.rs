@@ -181,6 +181,34 @@ fn wifi_conf_rejects_quotes_backslashes_and_controls() {
         wifi_credentials_rejected("home\nnetwork={\n\tkey_mgmt=NONE\n#", "correct-horse").is_some()
     );
     assert!(wifi_credentials_rejected("home\r", "correct-horse").is_some());
+    assert!(wifi_credentials_rejected(&"a".repeat(33), "correct-horse").is_some());
+    assert!(wifi_credentials_rejected(&"a".repeat(32), "correct-horse").is_none());
+    assert!(wifi_credentials_rejected("home", &"p".repeat(64)).is_some());
+    assert!(wifi_credentials_rejected("home", &"p".repeat(63)).is_none());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hm-wifi-perm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let conf = dir.join("wpa.conf");
+        super::wifi::write_secret_file_atomic(&conf, b"network={}\n").unwrap();
+        let mode = std::fs::metadata(&conf).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "wpa_supplicant.conf must be written 0600");
+        assert!(
+            !dir.join("wpa.conf.hm-tmp").exists(),
+            "temp file must be renamed away cleanly"
+        );
+        // When rename fails (target is an existing directory), temp file must be cleaned up.
+        let bad_target = dir.join("is-a-dir");
+        std::fs::create_dir_all(&bad_target).unwrap();
+        assert!(super::wifi::write_secret_file_atomic(&bad_target, b"secret").is_err());
+        assert!(
+            !dir.join("is-a-dir.hm-tmp").exists(),
+            "temp secret file must be removed on rename error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// M4: the write site's live set is what the watchdog reports — the

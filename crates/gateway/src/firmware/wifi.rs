@@ -174,7 +174,7 @@ impl Role {
             "ctrl_interface={}\nupdate_config=1\nnetwork={{\n\tssid=\"{}\"\n\tpsk=\"{}\"\n\tkey_mgmt=WPA-PSK\n}}\n",
             ctrl_dir, ssid, psk
         );
-        std::fs::write(wpa_conf, conf)
+        write_secret_file_atomic(std::path::Path::new(wpa_conf), conf.as_bytes())
     }
 
     /// Apply a new network with a join watchdog: if the new SSID does not
@@ -205,14 +205,20 @@ impl Role {
             return;
         }
         let bak = format!("{wpa_conf}.hm-bak");
-        if let Err(e) =
-            no_statx::copy_file(std::path::Path::new(wpa_conf), std::path::Path::new(&bak))
-        {
+        let orig_bytes = match no_statx::read_bytes(std::path::Path::new(wpa_conf)) {
+            Ok(b) => b,
+            Err(e) => {
+                exit_provisioning_and_report("reverted", format!("backup read failed: {e}"), &ssid);
+                return;
+            }
+        };
+        if let Err(e) = write_secret_file_atomic(std::path::Path::new(&bak), &orig_bytes) {
             exit_provisioning_and_report("reverted", format!("backup failed: {e}"), &ssid);
             return;
         }
         let old_ssid = Self::wifi_current_ssid().unwrap_or_default();
         if let Err(e) = Self::wifi_write_conf(&ssid, &psk) {
+            let _ = std::fs::remove_file(&bak);
             exit_provisioning_and_report("reverted", format!("conf write failed: {e}"), &ssid);
             return;
         }
@@ -222,12 +228,15 @@ impl Role {
         while std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_secs(2));
             if Self::wifi_joined(&ssid) {
+                let _ = std::fs::remove_file(&bak);
                 exit_provisioning_and_report("applied", "joined".into(), &ssid);
                 return;
             }
         }
-        // Watchdog fired: restore the backup and re-join the old network.
-        let _ = no_statx::copy_file(std::path::Path::new(&bak), std::path::Path::new(wpa_conf));
+        // Watchdog fired: restore the backup atomically with 0600 permissions,
+        // remove the plaintext backup file, and re-join the old network.
+        let _ = write_secret_file_atomic(std::path::Path::new(wpa_conf), &orig_bytes);
+        let _ = std::fs::remove_file(&bak);
         let _ = Self::wpa_cli(&["reconfigure"]);
         let restore_deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(Self::WIFI_JOIN_TIMEOUT_SECS);
@@ -291,11 +300,55 @@ pub(super) fn save_state(state_dir: &std::path::Path, level: u64, muted: bool) {
     }
 }
 
+/// Write a sensitive configuration file atomically (`tmp` + `rename`) with `0600`
+/// permissions so plaintext Wi-Fi credentials are never world-readable or half-written.
+pub(crate) fn write_secret_file_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".hm-tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Reject characters that break out of a quoted wpa_supplicant field:
-/// controls (newline, carriage return, NUL, tab, …), `"`, and `\`.
+/// controls (newline, carriage return, NUL, tab, …), `"`, and `\`, as well as
+/// IEEE 802.11 SSID (> 32 bytes) and WPA-PSK passphrase (> 63 chars) overflows.
 pub(crate) fn wifi_credentials_rejected(ssid: &str, psk: &str) -> Option<&'static str> {
-    if ssid.is_empty() || psk.len() < 8 {
-        return Some("ssid must be non-empty and psk >= 8 chars");
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Some("ssid must be 1..=32 bytes");
+    }
+    if psk.len() < 8 || psk.len() > 63 {
+        return Some("psk must be 8..=63 chars");
     }
     fn field_safe(s: &str) -> bool {
         !s.chars().any(|c| c.is_control() || c == '"' || c == '\\')
