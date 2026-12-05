@@ -9,7 +9,7 @@
   <p>
     <a href="README.md">English</a> ·
     <a href="README.zh-CN.md"><strong>简体中文</strong></a> ·
-    <a href="https://mymate.homes">官方网站 (mymate.homes)</a>
+    <a href="https://harness.fan">官方网站 (harness.fan)</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Gateway-Rust_(musl_static)-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Gateway" />
@@ -255,5 +255,5 @@ cargo test --workspace --all-features --all-targets --locked -- --test-threads=1
 - **开源使用**：**GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**（[`LICENSE`](LICENSE)）。
 - **北向 v2 协议例外**：**Apache License 2.0**（[`LICENSE-PROTOCOL-APACHE-2.0`](LICENSE-PROTOCOL-APACHE-2.0)，详见 [`LICENSING.md`](LICENSING.md)）。
 - **移植新主板（如小米 `OH2P`）**：参考 [`docs/PORTING.md`](docs/PORTING.md)。
-- **商业授权 / OEM 预装**：请联系 `zhangcong1985@gmail.com` / `yes999zc@163.com`（官网：[https://mymate.homes](https://mymate.homes)）。
+- **商业授权 / OEM 预装**：请联系 `zhangcong1985@gmail.com` / `yes999zc@163.com`（官网：[https://harness.fan](https://harness.fan)）。
 - 第三方依赖许可致谢见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
