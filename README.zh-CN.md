@@ -37,7 +37,7 @@
 | **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | 核心边缘大脑（`hm-core` 全量版 / `--slim` 精简版 + 关键词类别与自闻证据 + 诚实的每设备音频 EQ + Vue 3 控制台 + `DisplayImage` 投屏接口 + 家庭主脑委派 + Docker/NAS + 独立 `companion/android-core/` 伴侣核心） | 监听 Northbound v2 TCP `:8932`（音箱本机回环或局域网 NAS Docker） |
 | **`yes999zc/home-mate-gateway-linux`** *（本仓）* | [`v0.3.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.0) | Linux 统一多板卡硬件语音网关（Echo Dot 2 & 小米 LX06） | 独占/共享 ALSA、多麦 SpeexDSP AEC、双输出 STFT-ERB RES、Sidecar VAD 块对齐的离线 KWS（一语直达、本地退场、`--kws-gain` 与仅媒体 `media_duck_db` 闪避）、灯环、实体按键与非侵入式守护进程 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** *（新增）* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | 全新 ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸纸墨屏全双工 S2S + `DisplayImage`、CubeBox 1.54 寸、无屏通用） | 通过 UDP `:8933` 自动发现并直连 Core TCP `:8932` |
-| **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应 APK（含**全新小瑞像素桌宠**） | 适配带屏音箱、4 寸 86 墙面屏、平板、主力机与废旧安卓手机 |
+| **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.6.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.0) | Android 通用自适应 APK（含**全新小瑞像素桌宠**） | 适配带屏音箱、4 寸 86 墙面屏、平板、主力机与废旧安卓手机 |
 
 **严格硬件与声学隔离原则**：
 - 核心 `hm-core` 不包含任何硬件驱动分支；Linux 音箱全部通过本仓的 `Hardware` Trait + `DeviceProfile` + Cargo Feature 门控（`board-dot2` / `board-lx06`）适配，不同板卡编译期零冗余。
