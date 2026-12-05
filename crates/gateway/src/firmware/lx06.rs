@@ -71,11 +71,12 @@ fn encode_ref_i16_to_s24_3le(sample: i16, out: &mut [u8]) {
 
 /// Decimate 3×N frames of 48 kHz 8-channel `S32_LE` (LX06 `hw:0,3`) into N
 /// frames of 16 kHz 9-channel `S24_3LE` expected by `capture_thread`:
-///   - `ch0..5`: 6 anti-alias-averaged PDM mics (`>> 12`)
-///   - `ch6`: fixed un-comb-filtered perimeter mic `ch0` (fills the high-band
-///     `> 1.4 kHz` centre slot of `ArrayMixer` so off-axis speech is not
-///     comb-filtered to zero; low band `< 1.4 kHz` still uses the coherent
-///     perimeter array average)
+///   - `ch0..5`: 6 anti-alias-averaged PDM mics (`>> 12`), independently
+///     cancelled by SpeexDSP MDF and fused by `ArrayMixer::new_ring_only()`
+///     (6-mic coherent low-band average + 360° dynamic post-AEC high-band
+///     selection, Issue #95)
+///   - `ch6`: legacy/boot-health pad carrying `ch0` (ignored by LX06's
+///     ring-only `ArrayMixer` and 6-channel AEC loop)
 ///   - `ch7`: 0
 ///   - `ch8`: anti-alias-averaged stereo digital loopback `ch6..7` (`>> 16`)
 pub fn decimate_lx06_s32_to_s24_9ch(raw_s32: &[u8], out_s24: &mut [u8]) -> usize {
@@ -126,10 +127,11 @@ pub fn decimate_lx06_s32_to_s24_9ch(raw_s32: &[u8], out_s24: &mut [u8]) -> usize
             );
         }
 
-        // ch6: fixed un-comb-filtered perimeter mic `ch0` for ArrayMixer's
-        // high-band (> 1.4 kHz) slot. Putting `mean(ch0..5)` here previously
-        // forced `ArrayMixer::difference ≡ 0`, comb-filtering off-axis speech
-        // consonants/sibilants during music playback (Issue #13 RC-1).
+        // ch6: legacy/boot-health pad carrying `ch0`. The LX06 ring-only
+        // `ArrayMixer` never reads it: the high band (> 1.4 kHz) is the
+        // dynamically selected perimeter mic (Issue #95) and the AEC loop runs
+        // six cancellers. It must not become `mean(ch0..5)` again — that
+        // forced `ArrayMixer::difference ≡ 0` (Issue #13 RC-1).
         encode_i16_to_s24_3le(mic_i16[0], &mut out_s24[out_base + 6 * 3..out_base + 7 * 3]);
 
         // ch7: unused pad channel.
@@ -950,5 +952,64 @@ mod tests {
             (lo_ratio - 1.0).abs() < 0.05,
             "300 Hz coherent low-band gain drifted: ch0={lo_ch0_rms:.1} mixed={lo_mixed_rms:.1} ratio={lo_ratio:.3}"
         );
+    }
+
+    /// Issue #95: LX06 decimation + `ArrayMixer::new_ring_only()` eliminates the
+    /// 180° cylindrical shadow behind `ch0`: 3.5 kHz speech arriving at ANY of
+    /// the 6 perimeter mics (`ch0..5`) passes through with >0.85 gain and zero
+    /// comb-filtering, while 300 Hz coherent low-band keeps 6-mic unity average.
+    #[test]
+    fn lx06_ring_only_fusion_recovers_all_six_perimeter_azimuths() {
+        const OUT_N: usize = 2560; // 160 ms (8 hops @ 16 kHz)
+        const IN_N: usize = OUT_N * 3;
+        let rms = |xs: &[i16]| -> f64 {
+            let sq: f64 = xs.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            (sq / xs.len() as f64).sqrt()
+        };
+
+        for target_mic in 0..6usize {
+            let mut raw = Vec::with_capacity(IN_N * LX06_CAP_CHANNELS * 4);
+            for n in 0..IN_N {
+                let t = n as f64 / LX06_CAP_RATE as f64;
+                for c in 0..6usize {
+                    let diff = c.abs_diff(target_mic);
+                    let steps = diff.min(6 - diff);
+                    let atten = match steps {
+                        0 => 1.0,
+                        1 => 0.70,
+                        2 => 0.40,
+                        _ => 0.25,
+                    };
+                    let phase = (c as f64) * std::f64::consts::PI / 3.0;
+                    let s = (((2.0 * std::f64::consts::PI * 3500.0 * t + phase).sin()
+                        * 8000.0
+                        * atten) as i32)
+                        << LX06_MIC_SHIFT;
+                    raw.extend_from_slice(&s.to_le_bytes());
+                }
+                raw.extend_from_slice(&0i32.to_le_bytes());
+                raw.extend_from_slice(&0i32.to_le_bytes());
+            }
+
+            let mut s24 = vec![0u8; OUT_N * OUT_FRAME_BYTES];
+            assert_eq!(decimate_lx06_s32_to_s24_9ch(&raw, &mut s24), OUT_N);
+            let mut decoded = Vec::new();
+            super::super::capture::decode_s24_block(&s24, &mut decoded);
+            let chans: Vec<Vec<i16>> = (0..6)
+                .map(|c| decoded.iter().map(|r| r[c]).collect())
+                .collect();
+            let refs: Vec<&[i16]> = chans.iter().map(|v| v.as_slice()).collect();
+            let mut mixed = vec![0i16; OUT_N];
+            let mut mixer = super::super::aec::fusion::ArrayMixer::new_ring_only();
+            mixer.process(&refs, &mut mixed);
+
+            assert_eq!(mixer.selected_high_mic(), target_mic);
+            let target_rms = rms(&chans[target_mic][1280..]);
+            let mixed_rms = rms(&mixed[1280..]);
+            assert!(
+                mixed_rms > 0.85 * target_rms,
+                "LX06 azimuth ch{target_mic} collapsed: target={target_rms:.1} mixed={mixed_rms:.1}"
+            );
+        }
     }
 }

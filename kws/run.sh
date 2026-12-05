@@ -42,4 +42,16 @@ set -- \
 if [ -n "${KWS_VAD_MODEL:-}" ] && [ "${KWS_VAD_MODEL}" != "off" ] && [ -f "$KWS_VAD_MODEL" ]; then
     set -- "$@" --vad-model "$KWS_VAD_MODEL"
 fi
+# Input gain is the driver's own default (1.0 = bit-exact passthrough) unless an
+# operator sets HM_KWS_GAIN. The flag is not passed by default: an hm-kws built
+# before --kws-gain rejects unknown options with exit 2 and the supervisor would
+# restart-loop. When the flag is wanted, ask the driver first: --version prints
+# its caps, a pre-capability driver prints nothing and exits 2.
+if [ -n "${HM_KWS_GAIN:-}" ] && [ "${HM_KWS_GAIN}" != "1" ] && [ "${HM_KWS_GAIN}" != "1.0" ]; then
+    caps=$(./ld-linux-aarch64.so.1 --library-path . ./hm-kws --version 2>/dev/null) || caps=
+    case "$caps" in
+        *kws-gain*) set -- "$@" --kws-gain "$HM_KWS_GAIN" ;;
+        *) echo "[kws] run.sh: HM_KWS_GAIN=$HM_KWS_GAIN ignored - hm-kws has no --kws-gain (caps='$caps')" >&2 ;;
+    esac
+fi
 exec ./ld-linux-aarch64.so.1 --library-path . ./hm-kws "$@"

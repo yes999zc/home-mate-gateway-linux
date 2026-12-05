@@ -342,4 +342,6 @@ ps | grep -E "hm-core|hm-gateway|hm-kws" | grep -v grep || true
 echo ""
 echo "✓ Home Mate LX06 deployment complete!"
 echo "  Web Console: http://$DEVICE_IP:8930"
+echo "  KWS readback (/api/v0/mode, devices[].kws): state running, detail kws_gain=2.50;"
+echo "            a WARNING in detail = stale hm-kws packed at unity gain -> repack it from this tree"
 echo "  10-Min Beginner Guide: https://mymate.homes/#quickstart"

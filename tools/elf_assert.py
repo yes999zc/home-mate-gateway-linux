@@ -6,7 +6,7 @@ FINAL link to Zig's LLD, which pulled Zig's own musl build (malloc backed by
 `heap.SmpAllocator`) instead of Rust's bundled musl. Freed blocks were kept
 on per-size free lists forever — firmware RSS grew ~0.33 MB per second of
 played audio and the kernel killed it after ~57 min (exit 137; gateway
-docs/d/d-stage-close-20261110 §1.6). The fix keeps `zig cc` for the C
+internal note d-stage-close-20261110 §1.6). The fix keeps `zig cc` for the C
 dependencies (SpeexDSP) but final-links with rust-lld + Rust's libc.a.
 
 This tool is the gate on the artifact. All five assertions must hold or the

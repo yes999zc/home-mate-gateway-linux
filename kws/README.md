@@ -69,16 +69,43 @@ stdout, one JSON object per line:
 
 | event | fields |
 |---|---|
-| `ready` | `load_ms`, `threshold`, `score`, `trailing_blanks`, `threads`, `cpu` |
-| `keyword` | `keyword`, `fed_samples`, `fed_ms`, `last_token_s`, `detect_ms`, `wall_ms`, `n` |
-| `exit` | `fed_samples`, `detections`, `uptime_ms` |
-| `error` | `stage` (`load`/`stream`) |
+| `ready` | `load_ms`, `threshold`, `score`, `l2_threshold`, `l2_score`, `kws_gain`, `trailing_blanks`, `threads`, `cpu`, `vad`, `vad_gain` |
+| `keyword` | `keyword`, `fed_samples`, `fed_ms`, `last_token_s`, `lag_ms`, `wake_dur_ms`, `max_gap_ms`, `tier`, `l2_passed`, `l2_ms`, `wall_ms`, `n` |
+| `exit` | `fed_samples`, `detections`, `vad_misses`, `vad_audible_misses`, `uptime_ms` |
+| `error` | `stage` (`load`/`stream`/`keywords`) |
 
-Exit codes: 0 = stdin EOF or SIGTERM, 2 = model/stream creation failure.
+Exit codes: 0 = stdin EOF, SIGTERM or `--version`; 2 = model/stream failure, **or an
+unknown option / bad argument** (before anything is read).
 
 `fed_ms` is the stream position at detection (useful for diagnostics).
-`last_token_s`/`detect_ms` come from the model's own token timestamps and are
-**not** reliable on this stream (they report 0.84 s where the acoustic phrase
-ends at 2.5 s) — do not use them for latency claims. Real latency is measured
+`last_token_s` comes from the model's own token timestamps and is **not**
+reliable on this stream (it reports 0.84 s where the acoustic phrase ends at
+2.5 s) — do not use it for latency claims. `detect_ms` was removed on
+2026-11-15 for the same reason. Real latency is measured
 off the firmware's aligned pre/post measurement tracks
 (`tools/kws_latency_report.py`).
+
+## Options the launcher negotiates
+
+`hm-kws --version` prints `hm-kws <Cargo.toml version> caps=<capabilities>` and
+exits 0 (`caps` is `kws-gain` today). Both launchers — `kws/run.sh` on Dot2 and
+`deploy/lx06/kws-run.sh` — ask it before passing `--kws-gain`, because a driver
+built before that flag rejects unknown options with exit 2 and the supervisor
+would restart-loop it:
+
+- Dot2 never passes `--kws-gain` unless `HM_KWS_GAIN` is set to something other
+  than `1` (the driver default `1.0` is an exact passthrough).
+- LX06 asks for `2.5` (override: `HM_KWS_GAIN`). With an older driver it runs at
+  unity gain and says so on stderr; the gateway repeats it in `kws_report.detail`.
+
+`--vad-miss-rms-dbfs` (default `-50.0`) gates the `[kws] vad_miss` diagnostic: a
+speech segment of at least 300 ms — by sample count, so it also fires offline —
+that ends without a hit is logged only when the RMS the model consumed is at or
+above the threshold (`class=audible`). `exit` reports `vad_misses` and
+`vad_audible_misses` separately.
+
+Pack-time gate: `kws/check.sh <repo> <launcher> <driver> [--require-provenance]`
+refuses a driver that lacks any option its launcher passes, or whose
+`<driver>.build.json` (written by `kws/build.sh`) does not match `kws/driver.c`.
+`kws/assemble.sh` and `tools/pack_lx06_bundle.sh` both call it. `tools/kws_driver_test.sh`
+compiles `kws/driver.c` against `kws/stub_sherpa.c` and smoke-runs it in CI.

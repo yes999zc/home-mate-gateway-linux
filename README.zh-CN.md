@@ -42,6 +42,7 @@
 **严格硬件与声学隔离原则**：
 - 核心 `hm-core` 不包含任何硬件驱动分支；Linux 音箱全部通过本仓的 `Hardware` Trait + `DeviceProfile` + Cargo Feature 门控（`board-dot2` / `board-lx06`）适配，不同板卡编译期零冗余。
 - **分硬件家族 KWS 隔离与 `config_apply_v2`**：**LX06**（`0.20 / 2.50`）与 **Android**（`0.22 / 3.00`）自带独立硬件家族默认灵敏度，**Dot2** 代码/侧车默认值为 `0.25 / 3.00`（实机标定生产基线 `0.32 / 2.50`），多房互不污染；运行期 KWS/EQ/LED/声学参数通过北向 **`config_apply_v2`** 协议下发，其中 KWS 采用延迟生效回执（`Persisted` -> 仅在 `hm-kws` 就绪回报后确认 `Active`，20 秒单调时钟超时保护）。单机音量上限、混音比例与 VAD 门限按单台实测保存，不跨机复制。
+- **LX06 环形 360° 唤醒修复（`v0.3.0` · Issue #95）**：LX06 六麦阵列的高频（> 1.4 kHz）改为在 AEC 之后动态跟随能量最强的外围麦克风（+2.5 dB 迟滞、240 ms 驻留、10 ms 交叉淡入淡出），不再固定单麦，消除其后方的声学阴影；KWS 侧车新增软限幅 `--kws-gain`（LX06 为 `2.5`；Dot2 保持 `1.0` 逐样本直通，并与旧混音器逐位对比验证）。过期的 `hm-kws` 不再让唤醒侧车陷入重启循环：两个启动脚本都先询问 `hm-kws --version`，打包脚本拒绝与 `kws/driver.c` 不匹配的驱动，实际生效的增益通过 `kws_report.kws_gain` 上报北向（显示于 `devices[].kws.detail`）。
 - **播歌唤醒与退场根因修复（`v0.2.1` · Issue #13 RC-1..RC-4）+ 全双工频域 STFT-ERB RES**：
   - **RC-1（`lx06.rs`）**：修正 LX06 采音参考通道增益/对齐问题，播放音乐期间完整保留近端人声高频辅音与齿音，避免线性 AEC 被参考过驱压垮。
   - **RC-2（`aec/res.rs`, `capture.rs`）**：单 FFT 双输出频域 **STFT-ERB 残余回声抑制器（RES）** 在**半双工播歌期间同步生效**（在线性 AEC 基础上额外提供约 `24 dB` 残余音乐/混响/谐波压制，同时保真送入 `hm-kws` 与 Silero VAD 的人声唤醒辅音），并在半双工切全双工时无损保留 OLA 尾帧。
@@ -58,7 +59,7 @@
 | 目标形态 | 硬件型号与内存规格 | 目标架构与 Cargo Feature | 运行形态 | Core 位置与连接方式 |
 | :--- | :--- | :--- | :--- | :--- |
 | **目标 1：Amazon Echo Dot 2 (`dot2`)** | Echo Dot 2 (`AEOBC` / `RS03QR`), 512 MB RAM | `armv7-unknown-linux-musleabihf`<br/>`board-dot2`（默认）+ `clock32` | 本机独立运行：全量 `hm-core` + `hm-gateway` + 本地 `hm-kws`（代码默认 `0.25/3.00`；实机标定基线 `0.32/2.50`），7 麦 + ch8 回环 AEC、12 颗灯环、A/B 槽 OTA | **音箱本机** 全量 `hm-core`，回环 `127.0.0.1:8932` |
-| **目标 2：小米小爱 Pro `LX06` 256 MB (`lx06-256m`，已实机验收)** | `LX06` 256 MB 批次（`MemTotal >= 180,000 kB`，`/tmp` 约 120 MiB） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 本机独立双唤醒：`hm-core --slim` + `hm-gateway` + 本地 `hm-kws`（`0.20/2.50`，`gateway_vad`），方案 A（零改动 SquashFS），与原厂小爱共存 | **音箱本机** `hm-core --slim`，回环 `127.0.0.1:8932` |
+| **目标 2：小米小爱 Pro `LX06` 256 MB (`lx06-256m`，已实机验收)** | `LX06` 256 MB 批次（`MemTotal >= 180,000 kB`，`/tmp` 约 120 MiB） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 本机独立双唤醒：`hm-core --slim` + `hm-gateway` + 本地 `hm-kws`（`0.20/2.50`，`gateway_vad`，KWS 输入增益 `2.5`——环形 360° 高频融合，Issue #95），方案 A（零改动 SquashFS），与原厂小爱共存 | **音箱本机** `hm-core --slim`，回环 `127.0.0.1:8932` |
 | **目标 3A：小米小爱 Pro `LX06` 128 MB 瘦网关（实验性 · 需 NAS）** | `LX06` 128 MB 批次（`MemTotal < 180,000 kB`，约 118 MB RAM、`/tmp` 约 59 MiB） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 实验性仅网关瘦客户端：`hm-lx06-thin.tar.xz`（压缩 ~607 KB），不跑本机 `hm-core` 与 `hm-kws`，零改动 SquashFS *（尚未经 128 MB 真机验收）* | **局域网 NAS / 服务器上的全量 Docker `hm-core`**（带 Silero VAD，直连局域网 `:8932` 或 SSH 反向隧道） |
 | **目标 3B：小米小爱 Pro `LX06` 128 MB 无 NAS 单机纯 ASR（实验性 · 不推荐）** | `LX06` 128 MB 批次（`MemTotal < 180,000 kB`，无 NAS/服务器） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 实验性本机纯 ASR：`hm-core --slim`（`HM_VOICE_EVENTS=0`）+ `hm-gateway`，**跳过 `hm-kws`**；原厂小爱后仅剩 ~51 MiB 内存，极易高负载卡顿与唤醒困难 | **音箱本机** `hm-core --slim`，回环 `127.0.0.1:8932` *（不建议日常使用）* |
 

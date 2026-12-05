@@ -116,7 +116,10 @@ def run(binary, output):
                 try:
                     os.killpg(child.pid, 0)
                     return True
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
+                    # PermissionError: the id now names a group this user cannot
+                    # signal, so none of our same-uid children are in it any more
+                    # (the id was recycled after they exited). Not alive.
                     return False
             until = time.monotonic() + 3
             while group_alive() and time.monotonic() < until:

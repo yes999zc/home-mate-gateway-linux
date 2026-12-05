@@ -117,6 +117,7 @@ fn gateway_frames_round_trip() {
             local_exit: 1,
             threshold: 0.25,
             score: 3.0,
+            kws_gain: 1.0,
         },
         // v0.2.5 (D/T5): near-end speech fact with onset pre-roll.
         GatewayFrame::BargeIn {
@@ -557,4 +558,30 @@ fn keyword_tier_fields_are_optional_and_round_trip() {
     assert!(wire.contains(r#""l2_passed":true"#));
     let rt = decode_gateway(&wire).expect("tiered keyword decodes");
     assert_eq!(rt, tiered);
+}
+
+/// PR #96: `kws_gain` is additive. A frame from a gateway built before the
+/// field must still decode, and "absent" must read as "not reported" (0.0),
+/// the convention `threshold`/`score` already use.
+#[test]
+fn kws_report_gain_is_additive_and_absent_means_not_reported() {
+    let legacy = r#"{"type":"kws_report","device":"lx06","state":"running","detail":"ready in 10ms","restarts":0,"detections":0,"threshold":0.25,"score":3.0}"#;
+    let decoded = decode_gateway(legacy).expect("legacy kws_report decodes");
+    assert!(
+        matches!(
+            decoded,
+            GatewayFrame::KwsReport {
+                kws_gain: 0.0,
+                threshold: 0.25,
+                ..
+            }
+        ),
+        "a frame from before kws_gain must read as not reported: {decoded:?}"
+    );
+    let wire = encode_gateway(&decoded).unwrap();
+    assert!(
+        wire.contains(r#""kws_gain":0.0"#),
+        "kws_gain round-trips: {wire}"
+    );
+    assert_eq!(decode_gateway(&wire).unwrap(), decoded);
 }

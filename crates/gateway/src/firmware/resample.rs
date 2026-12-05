@@ -170,7 +170,7 @@ pub fn wav_to_device_frames(wav: &[u8], frame_bytes: usize) -> Option<(Vec<Vec<u
 /// `Vec<i16>` per period. That is ~24 MB of churn per play, and the on-device
 /// measurement showed the musl heap answering it by growing: +7.9 MB of RSS
 /// per 28 s play, +0.1 MB for a 275 ms one, flat when no play happens at all
-/// (three bisect arms, `docs/d/d-stage-close-20261110.md` §1.6). One flat
+/// (three bisect arms, `internal note d-stage-close-20261110.md` §1.6). One flat
 /// buffer keeps the same samples and the same tail fade with a single
 /// allocation, and the playback thread slices it per period.
 ///

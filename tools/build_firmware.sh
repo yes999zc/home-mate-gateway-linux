@@ -8,7 +8,7 @@
 #   Zig's own musl build. Its malloc is `heap.SmpAllocator`: freed small
 #   blocks go onto per-size free lists and never return to the OS, so the
 #   firmware's RSS grew ~0.33 MB per second of played audio and the kernel
-#   killed it after ~57 min (exit 137; gateway docs/d/d-stage-close §1.6).
+#   killed it after ~57 min (exit 137; gateway internal note d-stage-close §1.6).
 #
 #   The fix keeps `zig cc` for the C dependencies (vendored SpeexDSP: no
 #   arm-linux-musleabihf-gcc on this host) and moves only the final link to

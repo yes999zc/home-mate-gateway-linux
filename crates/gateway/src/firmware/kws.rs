@@ -23,7 +23,7 @@ use crate::fwlog;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
@@ -88,6 +88,10 @@ pub struct KwsStatus {
     /// not carry them (an older driver).
     pub threshold: f32,
     pub score: f32,
+    /// The input gain the LOADED model reported in its `ready` line
+    /// (0.0 = that line did not carry it: an older driver, which is why the
+    /// launchers negotiate `--kws-gain` through `hm-kws --version`).
+    pub kws_gain: f32,
     /// Active KWS bundle identity (`config_apply_v2` / #112) and monotonic
     /// generation counter, attached to `GatewayFrame::Keyword`.
     pub bundle_id: String,
@@ -110,6 +114,7 @@ impl KwsStatus {
             "local_exit": self.local_exit,
             "threshold": self.threshold,
             "score": self.score,
+            "kws_gain": self.kws_gain,
             "bundle_id": self.bundle_id,
             "bundle_generation": self.bundle_generation,
         })
@@ -164,6 +169,7 @@ pub enum KwsLifecycleEvent {
         load_ms: u64,
         threshold: Option<f32>,
         score: Option<f32>,
+        kws_gain: Option<f32>,
         loaded_hash: Option<String>,
         local_exit: u32,
     },
@@ -425,27 +431,19 @@ impl KwsControl {
     }
 }
 
-/// Lock-free tri-state for sidecar neural VAD (`0 = None/unknown`,
-/// `1 = Some(false)`, `2 = Some(true)`). Reset to `None` whenever the sidecar
-/// exits or restarts so `hm-core` seamlessly falls back to local/energy VAD.
-const VAD_UNKNOWN: u8 = 0;
-const VAD_SILENCE: u8 = 1;
-const VAD_SPEECH: u8 = 2;
-
-fn decode_vad_state(raw: u8) -> Option<bool> {
-    match raw {
-        VAD_SILENCE => Some(false),
-        VAD_SPEECH => Some(true),
-        _ => None,
-    }
-}
+/// G2: the sidecar-VAD block-alignment ledger (generation-tagged decision
+/// state, monotonic stores, the per-block latch rule and its regression
+/// tests) lives in `kws_vad.rs`; the line gate left kws.rs no room.
+use super::kws_vad::{
+    latch_vad_decision, pack_vad_decision, store_vad_decision, VAD_SILENCE, VAD_SPEECH, VAD_UNKNOWN,
+};
 
 /// Handle the audio thread uses to push blocks at the spotter.
 pub struct KwsFeed {
     tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     status: SharedStatus,
     control: KwsControl,
-    vad_state: Arc<AtomicU8>,
+    vad_decision: Arc<AtomicU64>,
 }
 
 impl KwsFeed {
@@ -482,10 +480,18 @@ impl KwsFeed {
         self.control.clone()
     }
 
-    /// Latest neural VAD decision from the sidecar (`None` when the sidecar
-    /// has no `--vad-model` or is currently restarting/down).
-    pub fn vad_speech(&self) -> Option<bool> {
-        decode_vad_state(self.vad_state.load(Ordering::Acquire))
+    /// G2 per-block VAD latch. The capture thread calls this ONCE per
+    /// uplink block, at a fixed point BEFORE the block is fed to the
+    /// spotter, and attaches the result to that block's `audio_chunk`.
+    /// `last_gen` is the capture thread's continuity memory across chunks:
+    /// a sidecar generation change between two latches (spawn attempt,
+    /// exit, error, restart) yields `None` for the boundary block so the
+    /// core falls back for exactly that block instead of carrying a
+    /// decision formed from another PCM history across the discontinuity.
+    /// `None` is also the answer whenever the sidecar has no `--vad-model`
+    /// or is currently restarting/down.
+    pub fn latch_vad(&self, last_gen: &mut Option<u64>) -> Option<bool> {
+        latch_vad_decision(self.vad_decision.load(Ordering::Acquire), last_gen)
     }
 }
 
@@ -506,6 +512,7 @@ pub enum DriverEvent {
         /// Contract v2 #4: the driver prints the values it actually loaded.
         threshold: Option<f32>,
         score: Option<f32>,
+        kws_gain: Option<f32>,
     },
     Keyword {
         keyword: String,
@@ -544,6 +551,10 @@ pub fn parse_event_line(line: &str) -> DriverEvent {
             load_ms: v["load_ms"].as_u64().unwrap_or(0),
             threshold: v["threshold"].as_f64().map(|f| f as f32),
             score: v["score"].as_f64().map(|f| f as f32),
+            kws_gain: v["kws_gain"]
+                .as_f64()
+                .map(|f| f as f32)
+                .filter(|f| f.is_finite() && *f > 0.0),
         },
         "keyword" => DriverEvent::Keyword {
             keyword: v["keyword"].as_str().unwrap_or("").to_string(),
@@ -599,7 +610,7 @@ pub fn spawn(
     retreat: Option<RetreatSink>,
 ) -> KwsFeed {
     spawn_with_admission(
-        dir, cpu, device, north, guard, level, retreat, None, None, None, None,
+        dir, cpu, device, north, guard, level, retreat, None, None, None, None, None,
     )
 }
 
@@ -651,6 +662,7 @@ pub(super) fn spawn_with_admission(
     admit: Option<HitAdmission>,
     lifecycle: Option<KwsLifecycleSink>,
     bundle_floor: Option<(Option<String>, u64)>,
+    expected_kws_gain: Option<f32>,
 ) -> KwsFeed {
     let (init_id, init_gen) =
         reconcile_bundle_meta("", 0, load_bundle_meta(&dir), bundle_floor.as_ref());
@@ -667,7 +679,7 @@ pub(super) fn spawn_with_admission(
     let signalled_at = Arc::new(AtomicU64::new(0));
     let reload_gen = Arc::new(AtomicU64::new(0));
     let wake = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
-    let vad_state = Arc::new(AtomicU8::new(VAD_UNKNOWN));
+    let vad_state = Arc::new(AtomicU64::new(pack_vad_decision(0, VAD_UNKNOWN)));
     let control = KwsControl {
         dir: dir.clone(),
         pid: pid.clone(),
@@ -680,7 +692,7 @@ pub(super) fn spawn_with_admission(
         tx: tx.clone(),
         status: status.clone(),
         control,
-        vad_state: vad_state.clone(),
+        vad_decision: vad_state.clone(),
     };
 
     let script = dir.join("run.sh");
@@ -711,6 +723,7 @@ pub(super) fn spawn_with_admission(
                 wake,
                 vad_state,
                 bundle_floor,
+                expected_kws_gain,
             )
         })
         .expect("spawn kws supervisor");
@@ -763,13 +776,16 @@ fn supervise(
     signalled_at: Arc<AtomicU64>,
     reload_gen: Arc<AtomicU64>,
     wake: Arc<(Mutex<u64>, std::sync::Condvar)>,
-    vad_state: Arc<AtomicU8>,
+    vad_decision: Arc<AtomicU64>,
     bundle_floor: Option<(Option<String>, u64)>,
+    expected_kws_gain: Option<f32>,
 ) {
     let mut attempt = 0usize;
     let mut reported_off = false;
     loop {
-        vad_state.store(VAD_UNKNOWN, Ordering::Release);
+        // Every spawn attempt is a discontinuity: the next decision comes
+        // from a fresh detector, whatever the previous one believed.
+        store_vad_decision(&vad_decision, true, VAD_UNKNOWN);
         let spawn_gen = reload_gen.load(Ordering::SeqCst);
         // Missing bundle: report once, then poll cheaply. Never call spawn —
         // it would statx per retry and flood the trap log (R0 finding).
@@ -917,7 +933,7 @@ fn supervise(
         let admit_r = admit.clone();
         let lifecycle_r = lifecycle.clone();
         let exit_r = exit_words.clone();
-        let vad_r = vad_state.clone();
+        let vad_r = vad_decision.clone();
         let saw_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_ready_r = saw_ready.clone();
         let reader = std::thread::Builder::new()
@@ -940,13 +956,14 @@ fn supervise(
                         &vad_r,
                         spawn_gen,
                         &saw_ready_r,
+                        expected_kws_gain,
                     );
                 }
             })
             .ok();
 
         let exit = reap(&mut child, &pid, &signalled_at);
-        vad_state.store(VAD_UNKNOWN, Ordering::Release);
+        store_vad_decision(&vad_decision, true, VAD_UNKNOWN);
         *tx.lock().unwrap() = None;
         if let Some(w) = writer {
             let _ = w.join();
@@ -981,6 +998,13 @@ fn supervise(
             continue;
         }
         let exit_detail = match &exit {
+            // Exit 2 before `ready` is the config/args code of kws/driver.c:
+            // an option the installed binary does not know, or a missing
+            // model. Name it, or the console only ever shows a sidecar that
+            // "keeps restarting".
+            Ok(st) if st.code() == Some(2) && !saw_ready.load(Ordering::Acquire) && ran < 5 => {
+                "config/args error (exit status 2) before ready - incompatible run.sh/hm-kws or missing model".into()
+            }
             Ok(st) => format!("sidecar exited ({st}) after {ran}s — restarting"),
             Err(e) => format!("wait failed: {e} — restarting"),
         };
@@ -1060,6 +1084,24 @@ fn set_status(status: &SharedStatus, state: &str, detail: String, restart: bool)
     }
 }
 
+/// The LX06 wake fix rests on `--kws-gain`, so the applied gain is a reported
+/// fact, never an assumption. Both launchers degrade to unity gain when the
+/// installed hm-kws predates the flag (they ask `hm-kws --version` first);
+/// this turns that degradation into a warning on the status `detail` instead
+/// of leaving it silent. `expected` is what the board launcher should have
+/// applied; `reported` is what the model said in its own `ready` line.
+pub(super) fn kws_gain_warning(expected: Option<f32>, reported: Option<f32>) -> Option<String> {
+    match (expected, reported) {
+        (Some(_), None) => Some(
+            "; WARNING: kws_gain not reported - driver predates --kws-gain".to_string(),
+        ),
+        (Some(exp), Some(g)) if (g - exp).abs() > 0.01 => Some(format!(
+            "; WARNING: kws_gain {g:.2} differs from expected {exp:.2} - stale hm-kws (unity gain) or HM_KWS_GAIN override"
+        )),
+        _ => None,
+    }
+}
+
 fn status_frame(device: &str, status: &SharedStatus) -> GatewayFrame {
     let st = status.lock().unwrap();
     GatewayFrame::KwsReport {
@@ -1077,6 +1119,7 @@ fn status_frame(device: &str, status: &SharedStatus) -> GatewayFrame {
         local_exit: st.local_exit,
         threshold: st.threshold,
         score: st.score,
+        kws_gain: st.kws_gain,
     }
 }
 
@@ -1109,9 +1152,10 @@ fn read_events(
     exit_words: &std::collections::HashSet<String>,
     status: &SharedStatus,
     spawn_hash: Option<String>,
-    vad_state: &AtomicU8,
+    vad_decision: &AtomicU64,
     spawn_gen: u64,
     saw_ready: &std::sync::atomic::AtomicBool,
+    expected_kws_gain: Option<f32>,
 ) {
     let reader = BufReader::new(stdout);
     for line in reader.lines() {
@@ -1121,6 +1165,7 @@ fn read_events(
                 load_ms,
                 threshold,
                 score,
+                kws_gain,
             } => {
                 saw_ready.store(true, Ordering::Release);
                 let mut st = status.lock().unwrap();
@@ -1132,12 +1177,24 @@ fn read_events(
                 if let Some(v) = score {
                     st.score = v;
                 }
-                st.detail = match (threshold, score) {
-                    (Some(t), Some(s)) => {
+                if let Some(v) = kws_gain {
+                    st.kws_gain = v;
+                }
+                let mut detail = match (threshold, score, kws_gain) {
+                    (Some(t), Some(s), Some(g)) => format!(
+                        "ready in {load_ms}ms (threshold={t:.2} score={s:.2} kws_gain={g:.2})"
+                    ),
+                    (Some(t), Some(s), None) => {
                         format!("ready in {load_ms}ms (threshold={t:.2} score={s:.2})")
                     }
                     _ => format!("ready in {load_ms}ms"),
                 };
+                let gain_warning = kws_gain_warning(expected_kws_gain, kws_gain);
+                if let Some(warning) = &gain_warning {
+                    detail.push_str(warning);
+                    fwlog!("[kws]{warning}");
+                }
+                st.detail = detail;
                 // M6b: the child opened the file that was on disk at spawn;
                 // only NOW is "it loaded this vocabulary" a fact.
                 if let Some(h) = spawn_hash.clone() {
@@ -1153,6 +1210,7 @@ fn read_events(
                         load_ms,
                         threshold,
                         score,
+                        kws_gain,
                         loaded_hash: spawn_hash.clone(),
                         local_exit: exit_words.len() as u32,
                     });
@@ -1232,20 +1290,21 @@ fn read_events(
                 }
             }
             DriverEvent::Vad { speech, .. } => {
-                vad_state.store(
+                store_vad_decision(
+                    vad_decision,
+                    false,
                     if speech { VAD_SPEECH } else { VAD_SILENCE },
-                    Ordering::Release,
                 );
             }
             DriverEvent::Exit { fed_ms, detections } => {
-                vad_state.store(VAD_UNKNOWN, Ordering::Release);
+                store_vad_decision(vad_decision, true, VAD_UNKNOWN);
                 fwlog!(
                     "[kws] sidecar closed: fed={}ms detections={detections}",
                     fed_ms
                 );
             }
             DriverEvent::Error { stage } => {
-                vad_state.store(VAD_UNKNOWN, Ordering::Release);
+                store_vad_decision(vad_decision, true, VAD_UNKNOWN);
                 let detail = format!("sidecar error at {stage}");
                 set_status(status, "down", detail.clone(), false);
                 north(status_frame(device, status));
@@ -1262,7 +1321,8 @@ fn read_events(
             DriverEvent::Unknown => {}
         }
     }
-    vad_state.store(VAD_UNKNOWN, Ordering::Release);
+    // Stdout closed: the sidecar this reader belonged to is gone.
+    store_vad_decision(vad_decision, true, VAD_UNKNOWN);
 }
 
 /// Build the northbound keyword fact and bump the counters. Split out so the

@@ -563,6 +563,10 @@ pub enum GatewayFrame {
         threshold: f32,
         #[serde(default)]
         score: f32,
+        /// The input gain the loaded model reports in its `ready` line
+        /// (0.0 = an older driver that does not say).
+        #[serde(default)]
+        kws_gain: f32,
     },
     /// R1j/P1: outcome of [`CoreFrame::KwsDeploy`]. `hash` is the FNV-1a of
     /// the file the device holds now (empty when the deploy was rejected).

@@ -22,3 +22,4 @@ build-staging/
 __pycache__/
 build/
 kws/hm-kws
+kws/hm-kws.build.json

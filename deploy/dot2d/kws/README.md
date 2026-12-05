@@ -25,7 +25,7 @@ and the keyword line are tracked here.
 
 `kw.txt` was lost once (device wipe 2026-11-12) while this table claimed it was tracked; it is now
 committed here (one line: `n ǐ h ǎo g āo d á @你好高达`). Score/threshold/trailing-blanks live in
-`run.sh` (`0.07 / 4.0 / 0`), so the keyword line carries no `:score #threshold` suffix.
+`run.sh` (`0.25 / 3.0 / 0`, all env-overridable), so the keyword line carries no `:score #threshold` suffix.
 
 ## Install (Mac → device, HTTP pull path)
 
@@ -57,6 +57,17 @@ chmod 755 hm-kws ld-linux-aarch64.so.1 run.sh
 
 emOS's busybox `chmod` rejects the symbolic `+x` form ("Bad mode") — use the
 numeric mode.
+
+Verify the pair before enabling it:
+
+```sh
+./ld-linux-aarch64.so.1 --library-path . ./hm-kws --version   # hm-kws <version> caps=kws-gain
+```
+
+A driver that prints nothing and exits 2 predates `--kws-gain`. That is safe:
+`run.sh` only passes the flag after this probe, so such a driver runs at unity
+gain and `run.sh` logs `[kws] run.sh: HM_KWS_GAIN=... ignored`. Assemble bundles
+with `kws/assemble.sh`, which refuses a driver that does not match `kws/driver.c`.
 
 ## Enable / disable
 

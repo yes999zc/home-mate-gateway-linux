@@ -90,6 +90,9 @@ pub(crate) struct FakeHardware {
     /// sample) and cleared by `playback_flush` so AEC/dealias contract tests
     /// see a real DAC->ch8 path.
     pub(crate) loopback_ch8: Option<Arc<Mutex<std::collections::VecDeque<i16>>>>,
+    /// When true, simulates LX06 dual-wake shared `dmixer` playback that
+    /// releases the output stream while idle (no continuous silence clock).
+    pub(crate) release_idle: bool,
 }
 
 impl FakeHardware {
@@ -114,6 +117,7 @@ impl FakeHardware {
                 capture_plan: Arc::new(Mutex::new(Default::default())),
                 capture_reference_mode: Arc::new(AtomicU64::new(0)),
                 loopback_ch8: None,
+                release_idle: false,
             },
             tx,
         )
@@ -279,6 +283,9 @@ impl Hardware for FakeHardware {
         self.probes.lock().unwrap().wake_locks += 1;
         Ok(())
     }
+    fn playback_releases_when_idle(&self) -> bool {
+        self.release_idle
+    }
     fn set_adc_mute(&self, on: bool) -> io::Result<()> {
         self.probes.lock().unwrap().adc_mutes.push(on);
         Ok(())
@@ -409,7 +416,56 @@ pub(crate) fn state_dir(tag: &str) -> PathBuf {
     d
 }
 
+// --- sidecar cleanup at process exit ------------------------------------------------
+//
+// `spawn_firmware` runs the firmware on a thread the tests never join, so the
+// KWS sidecar (`sh <state_dir>/kws/run.sh`) outlives the test binary: it is
+// reparented to launchd and its fixture loop keeps spinning forever. Every
+// state dir is registered here, and one atexit hook kills the sidecars whose
+// command line carries that dir.
+static LIVE_STATE_DIRS: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
+
+extern "C" fn kill_live_state_dir_sidecars() {
+    let Some(dirs) = LIVE_STATE_DIRS.get() else {
+        return;
+    };
+    let dirs = match dirs.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for dir in dirs.iter() {
+        let Some(dir_str) = dir.to_str() else {
+            continue;
+        };
+        // Best effort: the dir may already be gone, so a nonzero status and a
+        // missing `pkill` are both fine — exit must never be blocked.
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f", dir_str])
+            .status();
+    }
+}
+
+fn register_state_dir_for_cleanup(dir: &std::path::Path) {
+    let dirs = LIVE_STATE_DIRS.get_or_init(|| {
+        // `atexit` is installed exactly once, by whichever registration runs first.
+        unsafe {
+            libc::atexit(kill_live_state_dir_sidecars);
+        }
+        Mutex::new(Vec::new())
+    });
+    let mut dirs = match dirs.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !dirs.iter().any(|known| known == dir) {
+        dirs.push(dir.to_path_buf());
+    }
+}
+
 pub(crate) fn spawn_firmware(cfg: FirmwareConfig, hw: Arc<dyn Hardware>) {
+    // Register before the config moves into the thread: the thread is never
+    // joined, so the dir is the only handle that can kill the sidecar later.
+    register_state_dir_for_cleanup(&cfg.state_dir);
     std::thread::spawn(move || {
         let fw = Firmware::new(cfg, hw);
         let _ = fw.run();

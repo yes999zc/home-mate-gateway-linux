@@ -25,7 +25,7 @@
 //! time64 syscall. The firmware does not use those on a timer, and the trap
 //! counter on the device is the check that this stays true.
 //!
-//! Evidence and the image-level remainder: docs/d/p0-watchdog-resets-20261109.md
+//! Evidence and the image-level remainder: internal note p0-watchdog-resets-20261109.md
 
 #[cfg(target_arch = "arm")]
 use std::ffi::c_int;

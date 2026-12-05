@@ -784,7 +784,10 @@ async fn retreat_keyword_emits_local_exit_flushed_strictly_before_keyword() {
         "#!/bin/sh\n\
          d=$(dirname \"$0\")\n\
          echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
+         i=0\n\
          while true; do\n\
+           i=$((i+1))\n\
+           [ \"$i\" -ge 24000 ] && exit 0\n\
            if [ -f \"$d/fire_idle.flag\" ]; then\n\
              rm -f \"$d/fire_idle.flag\"\n\
              echo '{\"event\":\"keyword\",\"keyword\":\"停止播放\",\"fed_ms\":160,\"lag_ms\":0}'\n\
