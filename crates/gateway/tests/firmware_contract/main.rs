@@ -19,6 +19,8 @@ mod final_audit_regressions;
 mod full_duplex_res;
 mod handshake;
 mod link_faults;
+mod lx06_shared_playback_eq;
+mod media_duck;
 mod mute;
 mod playback;
 mod retreat_word;

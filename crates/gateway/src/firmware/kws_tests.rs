@@ -1,4 +1,5 @@
 use super::*;
+use crate::firmware::kws_vad::{decode_vad_state, pack_vad_decision, VAD_UNKNOWN};
 
 #[test]
 fn a_missing_sidecar_is_not_spawned() {
@@ -28,7 +29,8 @@ fn parses_ready_and_keyword_lines() {
         DriverEvent::Ready {
             load_ms: 6797,
             threshold: None,
-            score: None
+            score: None,
+            kws_gain: None
         }
     );
     assert_eq!(
@@ -67,6 +69,33 @@ fn ignores_log_noise_and_malformed_lines() {
     assert_eq!(
         parse_event_line(r#"{"event":"something_new"}"#),
         DriverEvent::Unknown
+    );
+}
+
+/// PR #96: `kws_gain` on the `ready` line is the applied fact the LX06 wake
+/// fix rests on. 0 is the "older driver" convention and junk is not a fact:
+/// both read as not reported, never as a gain of 0.
+#[test]
+fn ready_line_reports_the_applied_kws_gain() {
+    let ready = |json: &str| match parse_event_line(json) {
+        DriverEvent::Ready { kws_gain, .. } => kws_gain,
+        other => panic!("not a ready line: {other:?}"),
+    };
+    assert_eq!(
+        ready(
+            r#"{"event":"ready","name":"lx06","load_ms":6797,"threshold":0.25,"score":3.0,"kws_gain":2.50}"#
+        ),
+        Some(2.5)
+    );
+    assert_eq!(ready(r#"{"event":"ready","load_ms":1,"kws_gain":0}"#), None);
+    assert_eq!(
+        ready(r#"{"event":"ready","load_ms":1,"kws_gain":"x"}"#),
+        None
+    );
+    assert_eq!(
+        ready(r#"{"event":"ready","load_ms":1,"threshold":0.25,"score":3.0}"#),
+        None,
+        "a driver that predates the field reported nothing"
     );
 }
 
@@ -257,12 +286,69 @@ fn feed_without_sidecar_drops_instead_of_blocking() {
             reload_gen: Arc::new(AtomicU64::new(0)),
             wake: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
         },
-        vad_state: Arc::new(AtomicU8::new(VAD_UNKNOWN)),
+        vad_decision: Arc::new(AtomicU64::new(pack_vad_decision(0, VAD_UNKNOWN))),
     };
     let block = vec![0i16; 1280];
     feed.feed(&block);
     feed.feed(&block);
     assert_eq!(status.lock().unwrap().dropped_blocks, 2);
+}
+
+/// PR #96: a stale hm-kws rejects `--kws-gain` with exit 2 before `ready`.
+/// The supervisor used to report "sidecar exited (exit status: 2)" and
+/// restart-loop, so the console could not tell an incompatible
+/// run.sh/hm-kws pair from a crash. The detail now names the class.
+#[test]
+fn exit_two_before_ready_is_named_as_a_config_or_args_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("hm-kws-exit2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let north: NorthSink = Arc::new(|_f: GatewayFrame| {});
+    let feed = spawn(dir.clone(), 3, "test".into(), north, None, None, None);
+    let status = feed.status();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5_000);
+    let detail = loop {
+        let seen = status.lock().unwrap().detail.clone();
+        if seen.contains("config/args error") {
+            break seen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detail never named the exit-2 class, last saw: {seen}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(detail.contains("incompatible run.sh/hm-kws"), "{detail}");
+    // The bundle going away parks the supervisor in its cheap poll.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR #96: the applied gain is reported, not assumed. Dot2 expects nothing,
+/// so nothing can be wrong; LX06 expects 2.5, and both ways of losing it
+/// (a driver that predates the flag, a gain that came out different) are
+/// named.
+#[test]
+fn kws_gain_warning_names_a_stale_driver_or_a_degraded_launcher() {
+    assert_eq!(kws_gain_warning(None, None), None);
+    assert_eq!(kws_gain_warning(None, Some(2.5)), None);
+    assert_eq!(kws_gain_warning(Some(2.5), Some(2.5)), None);
+    assert_eq!(
+        kws_gain_warning(Some(2.5), Some(2.504)),
+        None,
+        "within the 0.01 tolerance"
+    );
+    let stale = kws_gain_warning(Some(2.5), None).unwrap();
+    assert!(stale.contains("kws_gain not reported"), "{stale}");
+    let mismatch = kws_gain_warning(Some(2.5), Some(1.0)).unwrap();
+    assert!(
+        mismatch.contains("kws_gain 1.00 differs from expected 2.50"),
+        "{mismatch}"
+    );
 }
 
 #[test]

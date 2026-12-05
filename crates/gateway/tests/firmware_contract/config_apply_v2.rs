@@ -563,6 +563,155 @@ async fn audio_eq_off_bypasses_playback_dsp_and_survives_cold_boot_reload() {
     }
 }
 
+/// Issue #95: verify LX06 shared-playback (`playback_releases_when_idle() == true`,
+/// `--loudness-bass 0.0`) applies `ConfigApply(AudioEq { curve: "off" })` with
+/// non-empty preserved bands while idle (no silence clock), delivers bit-exact
+/// uncolored hardware passthrough, and survives cold-boot reload of `off` from
+/// `audio_eq.json`. The toggle back to active EQ is in `lx06_shared_playback_eq.rs`.
+#[tokio::test]
+async fn lx06_shared_playback_audio_eq_off_passthrough_and_cold_boot_reload() {
+    let wav = wav_48k(4096, 8000);
+    let sd_ref = state_dir("cfgv2-lx06-eq-off-ref");
+    let flat_reference: Vec<i16> = {
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (mut hw, _btn) = FakeHardware::new(probes.clone());
+        hw.release_idle = true;
+        let (core, port) = spawn_fake_core().await;
+        let cfg = FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port}"),
+            state_dir: sd_ref,
+            model: "LX06".into(),
+            loudness: false,
+            loudness_bass: 0.0,
+            ..Default::default()
+        };
+        spawn_firmware(cfg, Arc::new(hw));
+        handshake_v2(&core).await;
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("lx06-play-ref", &wav, None)).await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "lx06-play-ref"))
+            .await;
+        let out = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        out
+    };
+    assert!(flat_reference.len() >= 4000);
+
+    let sd = state_dir("cfgv2-lx06-eq-off");
+    // Boot 1: apply `curve: "off"` with preserved bands while idle (release_idle = true).
+    {
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (mut hw, _btn) = FakeHardware::new(probes.clone());
+        hw.release_idle = true;
+        let (core, port) = spawn_fake_core().await;
+        let cfg = FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port}"),
+            state_dir: sd.clone(),
+            model: "LX06".into(),
+            loudness: true,
+            loudness_bass: 0.0,
+            ..Default::default()
+        };
+        spawn_firmware(cfg, Arc::new(hw));
+        handshake_v2(&core).await;
+
+        core.send(&CoreFrame::ConfigApply {
+            device: "dot2-d".into(),
+            core_node_id: "core-1".into(),
+            data_epoch: 1,
+            application_id: "app-lx06-off".into(),
+            operation_id: "op-lx06-off".into(),
+            desired_revision: 1,
+            block_generation: 1,
+            block: ConfigBlock::AudioEq,
+            schema_version: 1,
+            block_hash: "hash-lx06-off".into(),
+            expected_gateway_boot_id: None,
+            expected_state_revision: None,
+            capability_fingerprint: None,
+            values: json!({
+                "curve": "off",
+                "bands": [
+                    { "freq": 125.0, "gain_db": -3.0, "q": 1.2 },
+                    { "freq": 3500.0, "gain_db": 6.0, "q": 1.4 }
+                ]
+            }),
+        })
+        .await;
+        let rec = core
+            .until(|f| matches!(f, GatewayFrame::ConfigReceipt { operation_id, .. } if operation_id == "op-lx06-off"))
+            .await;
+        assert!(matches!(
+            rec,
+            GatewayFrame::ConfigReceipt {
+                status: ConfigReceiptStatus::Active,
+                ..
+            }
+        ));
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("lx06-play-off", &wav, None)).await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "lx06-play-off"))
+            .await;
+        let off_samples: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        assert_eq!(
+            off_samples, flat_reference,
+            "LX06 shared-playback Curve::Off must pass PCM bit-identically to hardware"
+        );
+    }
+
+    // Boot 2: cold-boot reload from persisted `audio_eq.json` (`curve: "off"`).
+    {
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (mut hw, _btn) = FakeHardware::new(probes.clone());
+        hw.release_idle = true;
+        let (core, port) = spawn_fake_core().await;
+        let cfg = FirmwareConfig {
+            core_addr: format!("127.0.0.1:{port}"),
+            state_dir: sd.clone(),
+            model: "LX06".into(),
+            loudness: true,
+            loudness_bass: 0.0,
+            ..Default::default()
+        };
+        spawn_firmware(cfg, Arc::new(hw));
+        handshake_v2(&core).await;
+
+        probes.lock().unwrap().all_samples.clear();
+        core.send(&play_frame("lx06-play-cold-off", &wav, None))
+            .await;
+        let _ = core
+            .until(|f| matches!(f, GatewayFrame::PlayFinished { task_id, .. } if task_id == "lx06-play-cold-off"))
+            .await;
+        let cold_samples: Vec<i16> = probes
+            .lock()
+            .unwrap()
+            .all_samples
+            .iter()
+            .copied()
+            .filter(|&s| s != 0)
+            .collect();
+        assert_eq!(
+            cold_samples, flat_reference,
+            "LX06 cold-boot audio_eq.json(off) must stay bit-exact passthrough"
+        );
+    }
+}
+
 #[tokio::test]
 async fn led_persistence_failure_reports_failed_receipt() {
     let probes = Arc::new(Mutex::new(Probes::default()));

@@ -87,6 +87,10 @@ pub fn mono_to_stereo_i16(mono: &[f32]) -> Vec<i16> {
     stereo
 }
 
+#[cfg(test)]
+#[path = "playback_duck_tests.rs"]
+mod duck_tests;
+
 #[derive(Debug)]
 pub(super) enum PlayAction {
     Samples { chan: Chan, samples: Vec<i16> },
@@ -227,6 +231,20 @@ impl Drop for PlaybackExitGuard {
 /// profile's measured `mix_gain` multiplier (#25).
 pub(crate) fn effective_playback_gain(level: u64, mix_gain: f32) -> f32 {
     level_to_gain(level) * mix_gain.clamp(0.0, 2.0)
+}
+
+/// G2 media-only duck: convert the configured depth (dB, 0 > db >= -60 as
+/// validated by `config_journal::validate_acoustics`) into the linear gain
+/// the mixer multiplies the MEDIA path by while the duck is armed. The
+/// clamp also covers a hand-edited `acoustics_config.json` (the boot load
+/// does not re-validate) and keeps 0 dB an exact no-op. The VOICE path is
+/// never multiplied by this gain — TTS stays bit-exact while media ducks.
+pub(super) fn media_duck_gain(db: f32) -> f32 {
+    // `clamp` propagates NaN; a non-finite depth must be an exact no-op.
+    if !db.is_finite() {
+        return 1.0;
+    }
+    10f32.powf(db.clamp(-60.0, 0.0) / 20.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,7 +537,7 @@ pub(super) fn playback_thread(
         // Read the authoritative level from `shared` (the contract test
         // caught a stale private copy ignoring volume_set — one source of
         // truth, one lock per 42 ms period).
-        let (level, eq_rev, eq_curve, eq_bands, live_mix_gain) = {
+        let (level, eq_rev, eq_curve, eq_bands, live_mix_gain, configured_duck, turn_duck_active) = {
             let sh = lock_or_fault(&shared, Some(&fault), "playback.shared");
             (
                 sh.volume,
@@ -527,6 +545,23 @@ pub(super) fn playback_thread(
                 sh.eq_curve,
                 sh.eq_bands.clone(),
                 sh.mix_gain,
+                sh.media_duck_gain,
+                // P1 turn duck: an ACTIVE VOICE TURN arms the media-only
+                // attenuation even when the turn spawns no TTS samples (C3's
+                // media_wake_slice deliberately answers with silence — a user
+                // speaking over music must duck it, not fight it). The turn
+                // states are the core's ladder strings (`assistant_state()`,
+                // [docs/led-states.md] in the core repo): wake = barge
+                // accepted, listening = follow window open, hearing = mic
+                // segment captured, thinking = processing before TTS.
+                // "speaking" is deliberately absent: it flows TTS samples, so
+                // the sample-overlap arm below already ducks. The device
+                // mute closes the conversation locally.
+                !sh.muted
+                    && matches!(
+                        sh.led_state.as_deref(),
+                        Some("wake" | "listening" | "hearing" | "thinking")
+                    ),
             )
         };
         if eq_rev != eq_applied {
@@ -570,6 +605,18 @@ pub(super) fn playback_thread(
             let b_first = music.periods == 0;
             let b_last = music.eos && music.pending.is_empty();
             fade_edges(b, b_first, b_last);
+            // G2 media-only duck (local overlap policy): while BOTH channels
+            // contribute samples to THIS period, the configured duck gain
+            // attenuates ONLY the media path — the voice (TTS) term is never
+            // multiplied by it, so answers stay bit-exact while media ducks.
+            // P1 turn duck: with NO voice samples in the period, an active
+            // voice turn (wake/listening/hearing/thinking, read above per
+            // period) arms the same media-only attenuation, so a user
+            // speaking over music ducks it even when the turn never
+            // synthesizes. An unconfigured depth (`None`, the default) leaves
+            // the mixer arithmetic untouched: no duck change unless armed.
+            let duck =
+                configured_duck.filter(|_| !b.is_empty() && (!a.is_empty() || turn_duck_active));
             // Mix → loudness ladder (bass/presence/gain by volume tier +
             // limiter) → stereo. The loudness stage sits BEFORE the
             // de-alias feed so the AEC reference is the curve that
@@ -582,7 +629,10 @@ pub(super) fn playback_thread(
             mono_buf.reserve(per);
             for i in 0..per {
                 let sa = a.get(i).copied().unwrap_or(0) as f32 / 32768.0;
-                let sb = b.get(i).copied().unwrap_or(0) as f32 / 32768.0;
+                let mut sb = b.get(i).copied().unwrap_or(0) as f32 / 32768.0;
+                if let Some(g) = duck {
+                    sb *= g;
+                }
                 mono_buf.push((sa + sb) * gain);
             }
             loudness.process(&mut mono_buf);
@@ -676,7 +726,7 @@ pub(super) fn playback_thread(
             // D-stage OOM forensics: `live` (allocated - freed) is the
             // program's own retained bytes; rss is what the kernel gave us.
             // They diverge exactly by the allocator's retention, which is the
-            // measured cause of the hourly OOM (see docs/d/d-stage-close).
+            // measured cause of the hourly OOM (see internal note d-stage-close).
             let (al, fr, live) = crate::alloc_live();
             let rss = rss_kb();
             fwlog!(

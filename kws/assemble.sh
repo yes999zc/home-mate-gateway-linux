@@ -46,6 +46,7 @@ done
 [ -n "$model" ] && [ -d "$model" ] || { echo "assemble: --model <dir> is required" >&2; exit 2; }
 [ -n "$glibc" ] && [ -d "$glibc" ] || { echo "assemble: --glibc <dir> is required" >&2; exit 2; }
 [ -f "$driver" ] || { echo "assemble: driver not found at $driver (run build.sh)" >&2; exit 2; }
+"$here/check.sh" "$here/.." "$here/run.sh" "$driver" --require-provenance
 [ -n "$out" ] || { echo "assemble: --out <dir> is required" >&2; exit 2; }
 
 for f in libsherpa-onnx-c-api.so libonnxruntime.so; do

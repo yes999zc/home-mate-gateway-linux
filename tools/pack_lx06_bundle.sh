@@ -11,8 +11,8 @@
 #     - /data/hm/hm-bundle.sha256
 #     - /data/hm/unxz (static aarch64 xz decompressor)
 #     - /data/hm/kws.sha256 + hm-kws-lx06.tar.xz (unpacked to /tmp/hm-kws via kws.url)
-#         - hm-kws (aarch64 glibc sidecar with #63/#65/#66 Silero VAD fixes)
-#         - deploy/lx06/kws-run.sh -> run.sh (--vad-model /tmp/hm/silero_vad.onnx --vad-gain 3.0)
+#         - hm-kws (aarch64 glibc sidecar with --version caps=kws-gain, --kws-gain, Silero VAD)
+#         - deploy/lx06/kws-run.sh -> run.sh (negotiates --kws-gain 2.5 via --version; --vad-model /tmp/hm/silero_vad.onnx --vad-gain 3.0)
 #         - Sherpa-ONNX KWS model + runtime shared libraries
 #
 #   --thin (128 MB RAM LX06 Thin Gateway, pairs with LAN Full Docker hm-core):
@@ -226,6 +226,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ "$STANDALONE_ASR_MODE" -eq 0 && -n "${SHERPA_PKG:-}" && -d "$SHERPA_PKG" ]]; then
         echo "=== [2b/4] Rebuilding aarch64 hm-kws sidecar ==="
         SHERPA_PKG="$SHERPA_PKG" "$HERE/kws/build.sh"
+    elif [[ "$STANDALONE_ASR_MODE" -eq 0 ]]; then
+        echo "=== [2b/4] SHERPA_PKG not set; reusing existing kws/hm-kws (provenance will be verified) ==="
     fi
 fi
 
@@ -233,6 +235,10 @@ CORE_BIN="$CORE_REPO/target/aarch64-unknown-linux-musl/release/hm-core"
 WEB_DIST="$CORE_REPO/web/dist"
 KWS_BIN="$HERE/kws/hm-kws"
 KWS_RUN="$HERE/deploy/lx06/kws-run.sh"
+
+if [[ "$STANDALONE_ASR_MODE" -eq 0 ]]; then
+    "$HERE/kws/check.sh" "$HERE" "$KWS_RUN" "$KWS_BIN" --require-provenance
+fi
 
 REQUIRED_INPUTS=("$CORE_BIN" "$GW_BIN" "$VAD_MODEL" "$WEB_DIST/index.html")
 if [[ "$STANDALONE_ASR_MODE" -eq 0 ]]; then
@@ -423,7 +429,8 @@ PY
 elif [[ "$STANDALONE_ASR_MODE" -eq 1 ]]; then
     echo "=== [4/4] Skipping hm-kws-lx06.tar.xz repack (--standalone-asr mode) ==="
 else
-    echo "=== [4/4] Skipping hm-kws-lx06.tar.xz repack (KWS_BASE_DIR not found at $KWS_BASE_DIR) ==="
+    echo "pack_lx06_bundle: KWS_BASE_DIR not found at $KWS_BASE_DIR (refusing to leave stale hm-kws-lx06.tar.xz in $OUT_DIR)" >&2
+    exit 1
 fi
 
 echo "=== LX06 Scheme A bundle artifacts ready in $OUT_DIR ==="

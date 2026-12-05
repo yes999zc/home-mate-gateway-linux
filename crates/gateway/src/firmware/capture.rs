@@ -224,7 +224,14 @@ pub(super) fn capture_thread(
     // signal for the ERLE dual-track (acceptance doc §0).
     let mut decoded: Vec<[i16; 9]> = Vec::with_capacity(UPLINK_FRAMES as usize);
     let mut fused = vec![0i16; UPLINK_FRAMES as usize];
-    let mut pre_aec = pipeline.is_some().then(aec::fusion::ArrayMixer::new);
+    let ring_only_fusion = pipeline.as_ref().is_some_and(|p| p.is_ring_only_fusion());
+    let mut pre_aec = pipeline.is_some().then(|| {
+        if ring_only_fusion {
+            aec::fusion::ArrayMixer::new_ring_only()
+        } else {
+            aec::fusion::ArrayMixer::new()
+        }
+    });
     let mut pre_out = vec![0i16; UPLINK_FRAMES as usize];
     let mut measure_files: Option<MeasureTracks> = if cfg.aec_measure && cfg.aec {
         MeasureTracks::open(&cfg.state_dir, cfg.aec_measure_secs)
@@ -250,7 +257,13 @@ pub(super) fn capture_thread(
     // corr 0.1-0.4 with the average, 0.4-0.9 with the fusion) — which is
     // precisely the "echo looks like a person" failure. Stateful across
     // blocks (33-tap crossover + 1 ms centre alignment).
-    let mut guard_mix = pipeline.is_some().then(aec::fusion::ArrayMixer::new);
+    let mut guard_mix = pipeline.is_some().then(|| {
+        if ring_only_fusion {
+            aec::fusion::ArrayMixer::new_ring_only()
+        } else {
+            aec::fusion::ArrayMixer::new()
+        }
+    });
     let mut res = pipeline
         .is_some()
         .then(aec::res::ResidualEchoSuppressor::new);
@@ -277,6 +290,13 @@ pub(super) fn capture_thread(
         g
     };
     let mut xrun_backoff = XrunBackoff::default();
+    // G2 sidecar-VAD block alignment: the capture thread's VAD continuity
+    // memory (the sidecar generation seen at the previous latch). A
+    // generation change between two blocks (sidecar spawn/exit/error/
+    // restart) makes the boundary chunk carry `vad_speech: None` so the
+    // core falls back for exactly that block instead of carrying a
+    // decision formed from another PCM history across the discontinuity.
+    let mut vad_latch_gen: Option<u64> = None;
     loop {
         if let Err(e) = super::capture_read::read_block(&mut buf, UPLINK_FRAMES, |bytes, frames| {
             hw.capture_read(bytes, frames)
@@ -412,6 +432,8 @@ pub(super) fn capture_thread(
             }
             let (cleaned_ref, mut ref_lock_all) = pipe.process(&decoded, &mut fused);
             let is_direct_clean_ref = pipe.is_direct_clean_ref();
+            let active_mics = pipe.active_mic_channels();
+            let selected_high_mic = pipe.selected_high_mic();
             if uplink_active {
                 // D/T5 debt #1: boot-time capture health. Only observed while
                 // the mic is ON and NOT muted — a muted device legitimately
@@ -429,12 +451,16 @@ pub(super) fn capture_thread(
                 }
                 if let Some(gmix) = guard_mix.as_mut() {
                     // Pre-AEC array fusion (same 33-tap crossover as the uplink
-                    // path, but on the RAW seven mics): the echo stays intact
-                    // and stays correlated with the reference, which is what
-                    // the guard needs. The naive average is gone.
+                    // path, but on the RAW mics; in ring-only mode, tracks the
+                    // exact high-band mic selected by post-AEC `pipe.fuse` so
+                    // double-talk RES/ERLE stays phase- and channel-consistent):
+                    // the echo stays intact and correlated with the reference.
+                    if ring_only_fusion {
+                        gmix.set_external_high_mic(selected_high_mic);
+                    }
                     let mut pre_mic = vec![0i16; decoded.len()];
                     for f in 0..decoded.len() / aec::FRAME {
-                        let chans: Vec<Vec<i16>> = (0..aec::MIC_CHANNELS)
+                        let chans: Vec<Vec<i16>> = (0..active_mics)
                             .map(|c| {
                                 decoded[f * aec::FRAME..(f + 1) * aec::FRAME]
                                     .iter()
@@ -469,7 +495,10 @@ pub(super) fn capture_thread(
                     barge_ctx = Some((pre_mic, cleaned_ref.clone(), ref_lock_all));
                 }
                 if let (Some(pre), Some(m)) = (pre_aec.as_mut(), measure_files.as_mut()) {
-                    let chans: Vec<Vec<i16>> = (0..aec::MIC_CHANNELS)
+                    if ring_only_fusion {
+                        pre.set_external_high_mic(selected_high_mic);
+                    }
+                    let chans: Vec<Vec<i16>> = (0..active_mics)
                         .map(|c| decoded.iter().map(|s| s[c]).collect())
                         .collect();
                     let refs: Vec<&[i16]> = chans.iter().map(|c| c.as_slice()).collect();
@@ -782,6 +811,18 @@ pub(super) fn capture_thread(
                 }
             }
         }
+        // G2 sidecar-VAD block alignment: latch the sidecar VAD decision
+        // ONCE per block, at a fixed point BEFORE this block is fed to the
+        // spotter. Chunk N therefore carries the causal decision for blocks
+        // ≤ N-1 — deterministic with respect to the fed-block sequence. The
+        // old read at send time (after the feed) raced the stdout reader
+        // inside the block window, so the same acoustic edge could attach
+        // to different chunks run to run; the latch removes that race and
+        // marks sidecar discontinuities with one `None` boundary block.
+        let vad_speech = kws_feed
+            .as_ref()
+            .map(|f| f.latch_vad(&mut vad_latch_gen))
+            .unwrap_or(None);
         let eval_out = publish_before_kws(
             &nearend,
             &block,
@@ -819,7 +860,6 @@ pub(super) fn capture_thread(
             continue;
         }
         use base64::Engine;
-        let vad_speech = kws_feed.as_ref().and_then(|f| f.vad_speech());
         #[cfg(feature = "board-lx06")]
         let (mut uplink_block, echo_gated) = if cfg.aec && duplex_full {
             (

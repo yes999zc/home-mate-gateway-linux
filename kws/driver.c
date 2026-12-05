@@ -30,6 +30,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -41,6 +42,36 @@
 #include <unistd.h>
 
 #include "c-api.h"
+
+#ifndef HM_KWS_VERSION
+#define HM_KWS_VERSION "dev"
+#endif
+#ifndef HM_KWS_CAPS
+#define HM_KWS_CAPS "kws-gain"
+#endif
+
+// Smooth soft-limiter for KWS input gain: linear up to 0.7, then C1-continuous
+// tanh knee into (-1.0, 1.0) so far-field speech on quieter mic arrays (e.g.
+// LX06 -65 dBFS floor) reaches Zipformer's operating range without hard-clipping
+// close-range speech. gain == 1.0 is an exact bit-identical passthrough.
+#define KWS_SOFT_KNEE 0.7f
+#define KWS_SOFT_HEADROOM (1.0f - KWS_SOFT_KNEE)
+
+static inline float apply_kws_soft_gain(float x, float gain) {
+  if (gain == 1.0f) return x;
+  float y = x * gain;
+  float ay = fabsf(y);
+  if (ay <= KWS_SOFT_KNEE) return y;
+  float out = KWS_SOFT_KNEE +
+              KWS_SOFT_HEADROOM * tanhf((ay - KWS_SOFT_KNEE) / KWS_SOFT_HEADROOM);
+  if (out > 1.0f) out = 1.0f;
+  return y < 0.0f ? -out : out;
+}
+
+static inline float amp_to_dbfs(float amp) {
+  if (!(amp > 1e-6f)) return -120.0f;
+  return 20.0f * log10f(amp);
+}
 
 // Firmware uplink block: 80 ms at 16 kHz. Keeping the same cadence means
 // one read() per block and no extra buffering on our side.
@@ -250,9 +281,10 @@ static void usage(const char *argv0) {
           "          [--max-token-gap-ms 380] [--l2-min-tokens 7]\n"
           "          [--trailing-blanks 0] [--num-threads 1] [--cpu N]\n"
           "          [--model-type zipformer2] [--name dot2-d]\n"
+          "          [--kws-gain 1.0] [--version]\n"
           "          [--vad-model F] [--vad-threshold 0.5] [--vad-gain 3.0]\n"
           "          [--vad-min-silence 0.001] [--vad-min-speech 0.001]\n"
-          "          [--vad-window-size 512]\n"
+          "          [--vad-window-size 512] [--vad-miss-rms-dbfs -50.0]\n"
           "\n"
           "stdin: raw s16le mono 16 kHz PCM, any block size.\n"
           "stdout: one JSON object per line (ready / keyword / vad / exit).\n"
@@ -286,8 +318,9 @@ struct Args {
   const char *vad_model;
   float threshold, score;
   float l2_threshold, l2_score;
+  float kws_gain;
   int min_wake_ms, max_wake_ms, max_token_gap_ms, l2_min_tokens;
-  float vad_threshold, vad_gain, vad_min_silence, vad_min_speech;
+  float vad_threshold, vad_gain, vad_min_silence, vad_min_speech, vad_miss_rms_dbfs;
   int trailing_blanks, num_threads, cpu, vad_window_size;
   int pace;  // read at real time (test harnesses pipe faster than the model)
 };
@@ -298,6 +331,7 @@ static int parse_args(int argc, char **argv, struct Args *a) {
   a->score = 4.0f;       // RUI production boost for the keyword line
   a->l2_threshold = 0.0f;   // 0 = disabled (legacy L1-only compatibility)
   a->l2_score = 2.20f;
+  a->kws_gain = 1.0f;    // 1.0 = exact passthrough (Dot2); LX06 uses 2.5 (+8 dB soft-limited)
   a->min_wake_ms = 400;
   a->max_wake_ms = 1400;
   a->max_token_gap_ms = 380;
@@ -314,6 +348,7 @@ static int parse_args(int argc, char **argv, struct Args *a) {
   a->vad_min_silence = 0.001f;  // Zero selects sherpa-onnx's 500 ms silence default.
   a->vad_min_speech = 0.001f;   // Zero selects its 250 ms speech default; Core owns hysteresis.
   a->vad_window_size = 512;
+  a->vad_miss_rms_dbfs = -50.0f;
 
   for (int i = 1; i < argc; i++) {
     const char *k = argv[i];
@@ -330,6 +365,10 @@ static int parse_args(int argc, char **argv, struct Args *a) {
     } else if (!strcmp(k, "--pace")) {
       a->pace = 1;
       continue;
+    } else if (!strcmp(k, "--version")) {
+      printf("hm-kws " HM_KWS_VERSION " caps=" HM_KWS_CAPS "\n");
+      fflush(stdout);
+      exit(0);
     } else if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
       return 1;
     } else if (i + 1 < argc) {
@@ -350,6 +389,7 @@ static int parse_args(int argc, char **argv, struct Args *a) {
     else if (!strcmp(k, "--score")) a->score = strtof(v, NULL);
     else if (!strcmp(k, "--l2-threshold")) a->l2_threshold = strtof(v, NULL);
     else if (!strcmp(k, "--l2-score")) a->l2_score = strtof(v, NULL);
+    else if (!strcmp(k, "--kws-gain")) a->kws_gain = strtof(v, NULL);
     else if (!strcmp(k, "--min-wake-ms")) a->min_wake_ms = (int)strtol(v, NULL, 10);
     else if (!strcmp(k, "--max-wake-ms")) a->max_wake_ms = (int)strtol(v, NULL, 10);
     else if (!strcmp(k, "--max-token-gap-ms")) a->max_token_gap_ms = (int)strtol(v, NULL, 10);
@@ -363,12 +403,15 @@ static int parse_args(int argc, char **argv, struct Args *a) {
     else if (!strcmp(k, "--vad-min-silence")) a->vad_min_silence = strtof(v, NULL);
     else if (!strcmp(k, "--vad-min-speech")) a->vad_min_speech = strtof(v, NULL);
     else if (!strcmp(k, "--vad-window-size")) a->vad_window_size = (int)strtol(v, NULL, 10);
+    else if (!strcmp(k, "--vad-miss-rms-dbfs")) a->vad_miss_rms_dbfs = strtof(v, NULL);
     else {
       fprintf(stderr, "[kws] unknown option %s\n", k);
       return -1;
     }
   }
+  if (!(a->kws_gain > 0.0f && a->kws_gain <= 16.0f)) a->kws_gain = 1.0f;
   if (!(a->vad_gain > 0.0f && a->vad_gain <= 32.0f)) a->vad_gain = 3.0f;
+  if (!isfinite(a->vad_miss_rms_dbfs)) a->vad_miss_rms_dbfs = -50.0f;
   if (!a->tokens || !a->encoder || !a->decoder || !a->joiner || !a->keywords_file) {
     return -1;
   }
@@ -387,6 +430,7 @@ int main(int argc, char **argv) {
   signal(SIGINT, on_signal);
   signal(SIGPIPE, SIG_IGN);  // writer gone = EOF on read, not a crash
 
+#ifdef __linux__
   if (args.cpu >= 0 && args.cpu < CPU_SETSIZE) {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -398,6 +442,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "[kws] pinned to cpu%d\n", args.cpu);
     }
   }
+#endif
 
   struct KwEntry kw_entries[MAX_KEYWORDS];
   char l1_buf[16384];
@@ -489,25 +534,35 @@ int main(int argc, char **argv) {
   print_json_str(args.name);
   printf(",\"load_ms\":%llu,"
          "\"threshold\":%.3f,\"score\":%.2f,\"l2_threshold\":%.3f,\"l2_score\":%.2f,"
+         "\"kws_gain\":%.2f,"
          "\"trailing_blanks\":%d,\"threads\":%d,\"cpu\":%d,\"vad\":%s,\"vad_gain\":%.2f}\n",
          (unsigned long long)load_ms, args.threshold, args.score,
-         args.l2_threshold, args.l2_score,
+         args.l2_threshold, args.l2_score, args.kws_gain,
          args.trailing_blanks, args.num_threads, args.cpu,
          vad ? "true" : "false", args.vad_gain);
   fflush(stdout);
   fprintf(stderr,
-          "[kws] ready in %llums (threshold=%.3f score=%.2f l2_threshold=%.3f l2_score=%.2f vad=%s gain=%.2f)\n",
+          "[kws] ready in %llums (threshold=%.3f score=%.2f l2_threshold=%.3f l2_score=%.2f kws_gain=%.2f vad=%s vad_gain=%.2f)\n",
           (unsigned long long)load_ms, args.threshold, args.score,
-          args.l2_threshold, args.l2_score,
+          args.l2_threshold, args.l2_score, args.kws_gain,
           vad ? "on" : "off", args.vad_gain);
 
   int16_t block[BLOCK_SAMPLES];
+  float raw_samples[BLOCK_SAMPLES];
   float samples[BLOCK_SAMPLES];
   float vad_samples[BLOCK_SAMPLES];
   uint64_t fed = 0;
   uint64_t detections = 0;
   int last_vad = -1;
   uint64_t vad_buffer_samples = 0;
+  uint64_t vad_misses = 0;
+  uint64_t vad_audible_misses = 0;
+  int vad_had_hit = 0;
+  float vad_raw_peak = 0.0f;
+  float vad_kws_peak = 0.0f;
+  double vad_kws_sq_sum = 0.0;
+  uint64_t vad_kws_samples = 0;
+  uint64_t last_miss_log_ms = 0;
   uint64_t exit_ms = monotonic_ms();
   uint64_t pace_start = monotonic_ms();
   uint64_t last_feed_ms = monotonic_ms();  // when the newest sample reached us
@@ -555,11 +610,25 @@ int main(int argc, char **argv) {
     }
     if (g_stop || got == 0) break;
     size_t nsamp = got / sizeof(int16_t);
-    for (size_t i = 0; i < nsamp; i++) samples[i] = (float)block[i] / 32768.0f;
+    float block_raw_peak = 0.0f;
+    float block_kws_peak = 0.0f;
+    double block_kws_sq = 0.0;
+    for (size_t i = 0; i < nsamp; i++) {
+      float raw = (float)block[i] / 32768.0f;
+      raw_samples[i] = raw;
+      float ar = fabsf(raw);
+      if (ar > block_raw_peak) block_raw_peak = ar;
+      float ks = apply_kws_soft_gain(raw, args.kws_gain);
+      samples[i] = ks;
+      float ak = fabsf(ks);
+      if (ak > block_kws_peak) block_kws_peak = ak;
+      block_kws_sq += (double)ks * (double)ks;
+    }
     ring_push(samples, nsamp);
+    int vad_speech_ended = 0;
     if (vad) {
       for (size_t i = 0; i < nsamp; i++) {
-        float x = samples[i] * args.vad_gain;
+        float x = raw_samples[i] * args.vad_gain;
         if (x > 1.0f) x = 1.0f;
         else if (x < -1.0f) x = -1.0f;
         vad_samples[i] = x;
@@ -577,9 +646,24 @@ int main(int argc, char **argv) {
         SherpaOnnxVoiceActivityDetectorPop(vad);
       }
       if (speech != last_vad) {
+        if (speech == 1) {
+          vad_had_hit = 0;
+          vad_raw_peak = 0.0f;
+          vad_kws_peak = 0.0f;
+          vad_kws_sq_sum = 0.0;
+          vad_kws_samples = 0;
+        } else if (last_vad == 1) {
+          vad_speech_ended = 1;
+        }
         printf("{\"event\":\"vad\",\"speech\":%s}\n", speech ? "true" : "false");
         fflush(stdout);
         last_vad = speech;
+      }
+      if (speech == 1) {
+        if (block_raw_peak > vad_raw_peak) vad_raw_peak = block_raw_peak;
+        if (block_kws_peak > vad_kws_peak) vad_kws_peak = block_kws_peak;
+        vad_kws_sq_sum += block_kws_sq;
+        vad_kws_samples += nsamp;
       }
     }
     SherpaOnnxOnlineStreamAcceptWaveform(stream, SAMPLE_RATE, samples, (int32_t)nsamp);
@@ -590,6 +674,7 @@ int main(int argc, char **argv) {
       SherpaOnnxDecodeKeywordStream(spotter, stream);
       const SherpaOnnxKeywordResult *r = SherpaOnnxGetKeywordResult(spotter, stream);
       if (r && r->keyword && r->keyword[0] != '\0') {
+        vad_had_hit = 1;
         double first_ts = -1.0;
         double last_ts = 0.0;   // phrase-relative; kept for telemetry & log
         double max_gap_s = 0.0;
@@ -641,6 +726,7 @@ int main(int argc, char **argv) {
         // observable here — see the note at the top of this file).
         double fed_ms = (double)fed * 1000.0 / (double)SAMPLE_RATE;
         double lag_ms = (double)(monotonic_ms() - last_feed_ms);
+        float hit_kws_peak = vad_kws_peak > block_kws_peak ? vad_kws_peak : block_kws_peak;
         detections++;
         fputs("{\"event\":\"keyword\",\"keyword\":", stdout);
         print_json_str(r->keyword);
@@ -658,12 +744,15 @@ int main(int argc, char **argv) {
         fflush(stdout);
         if (tier) {
           fprintf(stderr,
-                  "[kws] HIT %s (fed=%.2fs lag=%.0fms tier=%s dur=%llums gap=%llums l2=%s %llums)\n",
+                  "[kws] HIT %s (fed=%.2fs lag=%.0fms tier=%s dur=%llums gap=%llums l2=%s %llums kws_peak=%.1fdBFS gain=%.2f)\n",
                   r->keyword, fed_ms / 1000.0, lag_ms, tier, wake_dur_u64,
-                  max_gap_u64, l2_passed ? "pass" : "fail", (unsigned long long)l2_ms);
+                  max_gap_u64, l2_passed ? "pass" : "fail", (unsigned long long)l2_ms,
+                  amp_to_dbfs(hit_kws_peak), args.kws_gain);
         } else {
-          fprintf(stderr, "[kws] HIT %s (fed=%.2fs lag=%.0fms dur=%llums gap=%llums)\n",
-                  r->keyword, fed_ms / 1000.0, lag_ms, wake_dur_u64, max_gap_u64);
+          fprintf(stderr,
+                  "[kws] HIT %s (fed=%.2fs lag=%.0fms dur=%llums gap=%llums kws_peak=%.1fdBFS gain=%.2f)\n",
+                  r->keyword, fed_ms / 1000.0, lag_ms, wake_dur_u64, max_gap_u64,
+                  amp_to_dbfs(hit_kws_peak), args.kws_gain);
         }
         // Reset so the same phrase can trigger again; the stream keeps its
         // feature pipeline, the decoder state restarts.
@@ -671,11 +760,36 @@ int main(int argc, char **argv) {
       }
       SherpaOnnxDestroyKeywordResult(r);
     }
+
+    if (vad_speech_ended && !vad_had_hit) {
+      uint64_t dur_ms = vad_kws_samples * 1000ull / (uint64_t)SAMPLE_RATE;
+      if (dur_ms >= 300) {
+        vad_misses++;
+        float kws_rms = vad_kws_samples > 0
+            ? sqrtf((float)(vad_kws_sq_sum / (double)vad_kws_samples))
+            : 0.0f;
+        float kws_rms_db = amp_to_dbfs(kws_rms);
+        if (kws_rms_db >= args.vad_miss_rms_dbfs) {
+          vad_audible_misses++;
+          uint64_t now_ms = monotonic_ms();
+          if (last_miss_log_ms == 0 || now_ms - last_miss_log_ms >= 2000) {
+            fprintf(stderr,
+                    "[kws] vad_miss class=audible dur=%llums raw_peak=%.1fdBFS kws_peak=%.1fdBFS kws_rms=%.1fdBFS thr=%.1fdBFS kws_gain=%.2f\n",
+                    (unsigned long long)dur_ms, amp_to_dbfs(vad_raw_peak),
+                    amp_to_dbfs(vad_kws_peak), kws_rms_db, args.vad_miss_rms_dbfs,
+                    args.kws_gain);
+            last_miss_log_ms = now_ms;
+          }
+        }
+      }
+    }
   }
 
   printf("{\"event\":\"exit\",\"fed_samples\":%llu,\"detections\":%llu,"
+         "\"vad_misses\":%llu,\"vad_audible_misses\":%llu,"
          "\"uptime_ms\":%llu}\n",
          (unsigned long long)fed, (unsigned long long)detections,
+         (unsigned long long)vad_misses, (unsigned long long)vad_audible_misses,
          (unsigned long long)(monotonic_ms() - exit_ms));
   fflush(stdout);
   if (vad) SherpaOnnxDestroyVoiceActivityDetector(vad);

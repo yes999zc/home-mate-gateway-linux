@@ -10,7 +10,7 @@ The stock microphone alias `noop` and speaker alias `plug:dmixer` on the tested 
 
 ### Packaging (256 MB Full Mode)
 
-Build and pack with `./tools/pack_lx06_bundle.sh` (which runs `./tools/build_core.sh --slim`, `./tools/build_firmware_lx06.sh`, and enforces the `<= 6.0 MiB` `/data` UBIFS cap for `hm-bundle.tar.xz`). Pair the AArch64 `hm-gateway` with the `--slim` `hm-core`, compiled `web/` console assets, pinned `silero_vad.onnx`, and the separately hosted `hm-kws-lx06.tar.xz` archive (with `deploy/lx06/kws-run.sh` packed as `run.sh`). Store the KWS URL in `/data/hm/kws.url`, its lowercase SHA-256 in `/data/hm/kws.sha256`, and the main archive SHA-256 in `/data/hm/hm-bundle.sha256`. Preserve the board's static `/data/hm/unxz` decoder.
+Build and pack with `./tools/pack_lx06_bundle.sh` (which runs `./tools/build_core.sh --slim`, `./tools/build_firmware_lx06.sh`, and enforces the `<= 6.0 MiB` `/data` UBIFS cap for `hm-bundle.tar.xz`). Pair the AArch64 `hm-gateway` with the `--slim` `hm-core`, compiled `web/` console assets, pinned `silero_vad.onnx`, and the separately hosted `hm-kws-lx06.tar.xz` archive (with `deploy/lx06/kws-run.sh` packed as `run.sh`). Store the KWS URL in `/data/hm/kws.url`, its lowercase SHA-256 in `/data/hm/kws.sha256`, and the main archive SHA-256 in `/data/hm/hm-bundle.sha256`. Preserve the board's static `/data/hm/unxz` decoder. Before packing, the script runs `kws/check.sh`: an `hm-kws` that does not match `kws/driver.c`, or that lacks an option `kws-run.sh` passes, stops the pack instead of shipping a restart loop.
 
 Install in one command:
 
@@ -20,7 +20,7 @@ Install in one command:
   --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz
 ```
 
-After boot, verify `devices[].mic.vad.endpoint.kind` is `gateway_vad` through `/api/v0/mode`. The supervisor checks the unpacked gateway's shared-audio contract (`lx06-idle-wake-v1`) before activation.
+After boot, verify `devices[].mic.vad.endpoint.kind` is `gateway_vad` through `/api/v0/mode`, and that `devices[].kws.state` is `running` with `kws_gain` `2.5` (`detail` carries `kws_gain=2.50`). A `detail` ending in `WARNING: kws_gain ...` means the packed `hm-kws` predates `--kws-gain`: the launcher kept it at unity gain instead of restart-looping — repack `hm-kws-lx06.tar.xz` from this tree. The supervisor checks the unpacked gateway's shared-audio contract (`lx06-idle-wake-v1`) before activation.
 
 ## Mode 2: 128 MB RAM Thin Gateway (`lx06-128m` — Experimental)
 
@@ -95,6 +95,7 @@ Behavior & trade-offs in Standalone Pure-ASR mode:
 In 256 MB full mode the KWS runtime lives in `/tmp/hm-kws` and is fetched after a reboot. If its archive host is unreachable or SHA-256 verification fails, the supervisor never blocks gateway startup and never loads an unverified archive:
 - `init.sh` starts `hm-gateway` immediately with `--kws --kws-dir /tmp/hm-kws` (keeping microphones, playback, buttons, acoustic echo guard, and Core status online) and retries KWS download asynchronously in the background every 60 s without blocking the 1 Hz supervisor loop.
 - While `/tmp/hm-kws/run.sh` is absent, `hm-gateway`'s built-in `kws::supervise()` reports `kws.state = "off"` honestly to Core/Console, and `VendorMonitor` dynamically relaxes its local-KWS candidate gate so Core's existing `proactive_asr_wake` policy (if enabled by the user) can wake Home Mate without preempting active native XiaoAi dialogs.
+- The archive's `hm-kws` and `run.sh` are verified as a pair at pack time. On the device, `run.sh` asks `hm-kws --version` before passing `--kws-gain 2.5`; an older driver runs at unity gain, and the gateway reports that as `kws_report.kws_gain = 1.0` with a `WARNING` in `detail` — a reported fact, never a silent fallback.
 - Once a verified KWS archive is atomically unpacked into `/tmp/hm-kws` (with persisted `kws-persist/*` config restored), `kws::supervise()` automatically hot-starts `hm-kws` in place within seconds and flips `VendorMonitor` back to local-KWS gating — with **zero gateway restart**, zero TCP disconnect, and zero audio interruption.
 
 Run host-side supervisor tests covering 256 MB full mode, 128 MB thin mode, and 128 MB standalone pure-ASR mode (cold boot, cache reuse, mode precedence, `HM_VOICE_EVENTS=0`, thin bundle, full-bundle stripping, `core.addr`/`core.token`, `< 180000 kB` auto-detection, and `install-lx06.sh` CLI conflict checks):

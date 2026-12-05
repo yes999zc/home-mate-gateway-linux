@@ -34,14 +34,16 @@
 
 | 仓库 | 最新版本 | 定位 | 关系 |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | 核心边缘大脑（`hm-core` 全量版 / `--slim` 精简版 + Vue 3 控制台 + `DisplayImage` 投屏接口 + 家庭主脑委派 + Docker/NAS） | 监听 Northbound v2 TCP `:8932`（音箱本机回环或局域网 NAS Docker） |
-| **`yes999zc/home-mate-gateway-linux`** *（本仓）* | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Linux 统一多板卡硬件语音网关（Echo Dot 2 & 小米 LX06） | 独占/共享 ALSA、多麦 SpeexDSP AEC、双输出 STFT-ERB RES、离线 KWS 侧车（一语直达与本地退场）、灯环、实体按键与非侵入式守护进程 |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | 核心边缘大脑（`hm-core` 全量版 / `--slim` 精简版 + 关键词类别与自闻证据 + 诚实的每设备音频 EQ + Vue 3 控制台 + `DisplayImage` 投屏接口 + 家庭主脑委派 + Docker/NAS + 独立 `companion/android-core/` 伴侣核心） | 监听 Northbound v2 TCP `:8932`（音箱本机回环或局域网 NAS Docker） |
+| **`yes999zc/home-mate-gateway-linux`** *（本仓）* | [`v0.3.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.0) | Linux 统一多板卡硬件语音网关（Echo Dot 2 & 小米 LX06） | 独占/共享 ALSA、多麦 SpeexDSP AEC、双输出 STFT-ERB RES、Sidecar VAD 块对齐的离线 KWS（一语直达、本地退场、`--kws-gain` 与仅媒体 `media_duck_db` 闪避）、灯环、实体按键与非侵入式守护进程 |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** *（新增）* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | 全新 ESP-IDF 6.1 一仓三板 ESP32-S3 网关（CHD 3.5 寸纸墨屏全双工 S2S + `DisplayImage`、CubeBox 1.54 寸、无屏通用） | 通过 UDP `:8933` 自动发现并直连 Core TCP `:8932` |
 | **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Android 通用自适应 APK（含**全新小瑞像素桌宠**） | 适配带屏音箱、4 寸 86 墙面屏、平板、主力机与废旧安卓手机 |
 
 **严格硬件与声学隔离原则**：
 - 核心 `hm-core` 不包含任何硬件驱动分支；Linux 音箱全部通过本仓的 `Hardware` Trait + `DeviceProfile` + Cargo Feature 门控（`board-dot2` / `board-lx06`）适配，不同板卡编译期零冗余。
 - **分硬件家族 KWS 隔离与 `config_apply_v2`**：**LX06**（`0.20 / 2.50`）与 **Android**（`0.22 / 3.00`）自带独立硬件家族默认灵敏度，**Dot2** 代码/侧车默认值为 `0.25 / 3.00`（实机标定生产基线 `0.32 / 2.50`），多房互不污染；运行期 KWS/EQ/LED/声学参数通过北向 **`config_apply_v2`** 协议下发，其中 KWS 采用延迟生效回执（`Persisted` -> 仅在 `hm-kws` 就绪回报后确认 `Active`，20 秒单调时钟超时保护）。单机音量上限、混音比例与 VAD 门限按单台实测保存，不跨机复制。
+- **Sidecar VAD 块对齐与仅媒体闪避（`v0.3.0` · G2）**：`audio_chunk.vad_speech` 标志在每个 80 ms 块进入 `hm-kws` 之前的固定点锁存一次，并用侧车代际把每次 spawn/exit/restart 标记为恰好一个 `None` 边界块——同一段语音起止不再因侧车时序落进不同块，重启也无法把过期决策拼接跨界（核心仅对该块回退能量 VAD；线上契约不变）。声学块新增可选 `media_duck_db`（0 > dB ≥ -60）：配置后且语音（TTS）流与媒体流重叠时，混音器只按该系数衰减媒体路径——语音样本永不乘以闪避系数（逐位精确 TTS，契约测试覆盖），单独播放媒体时保持原音量。未配置（`None`，所有现网单元的默认值）时混音器运算完全不变。
+- **LX06 环形 360° 唤醒修复（`v0.3.0` · Issue #95）**：LX06 六麦阵列的高频（> 1.4 kHz）改为在 AEC 之后动态跟随能量最强的外围麦克风（+2.5 dB 迟滞、240 ms 驻留、10 ms 交叉淡入淡出），不再固定单麦，消除其后方的声学阴影；KWS 侧车新增软限幅 `--kws-gain`（LX06 为 `2.5`；Dot2 保持 `1.0` 逐样本直通，并与旧混音器逐位对比验证）。过期的 `hm-kws` 不再让唤醒侧车陷入重启循环：两个启动脚本都先询问 `hm-kws --version`，打包脚本拒绝与 `kws/driver.c` 不匹配的驱动，实际生效的增益通过 `kws_report.kws_gain` 上报北向（显示于 `devices[].kws.detail`）。
 - **播歌唤醒与退场根因修复（`v0.2.1` · Issue #13 RC-1..RC-4）+ 全双工频域 STFT-ERB RES**：
   - **RC-1（`lx06.rs`）**：修正 LX06 采音参考通道增益/对齐问题，播放音乐期间完整保留近端人声高频辅音与齿音，避免线性 AEC 被参考过驱压垮。
   - **RC-2（`aec/res.rs`, `capture.rs`）**：单 FFT 双输出频域 **STFT-ERB 残余回声抑制器（RES）** 在**半双工播歌期间同步生效**（在线性 AEC 基础上额外提供约 `24 dB` 残余音乐/混响/谐波压制，同时保真送入 `hm-kws` 与 Silero VAD 的人声唤醒辅音），并在半双工切全双工时无损保留 OLA 尾帧。
@@ -58,7 +60,7 @@
 | 目标形态 | 硬件型号与内存规格 | 目标架构与 Cargo Feature | 运行形态 | Core 位置与连接方式 |
 | :--- | :--- | :--- | :--- | :--- |
 | **目标 1：Amazon Echo Dot 2 (`dot2`)** | Echo Dot 2 (`AEOBC` / `RS03QR`), 512 MB RAM | `armv7-unknown-linux-musleabihf`<br/>`board-dot2`（默认）+ `clock32` | 本机独立运行：全量 `hm-core` + `hm-gateway` + 本地 `hm-kws`（代码默认 `0.25/3.00`；实机标定基线 `0.32/2.50`），7 麦 + ch8 回环 AEC、12 颗灯环、A/B 槽 OTA | **音箱本机** 全量 `hm-core`，回环 `127.0.0.1:8932` |
-| **目标 2：小米小爱 Pro `LX06` 256 MB (`lx06-256m`，已实机验收)** | `LX06` 256 MB 批次（`MemTotal >= 180,000 kB`，`/tmp` 约 120 MiB） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 本机独立双唤醒：`hm-core --slim` + `hm-gateway` + 本地 `hm-kws`（`0.20/2.50`，`gateway_vad`），方案 A（零改动 SquashFS），与原厂小爱共存 | **音箱本机** `hm-core --slim`，回环 `127.0.0.1:8932` |
+| **目标 2：小米小爱 Pro `LX06` 256 MB (`lx06-256m`，已实机验收)** | `LX06` 256 MB 批次（`MemTotal >= 180,000 kB`，`/tmp` 约 120 MiB） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 本机独立双唤醒：`hm-core --slim` + `hm-gateway` + 本地 `hm-kws`（`0.20/2.50`，`gateway_vad`，KWS 输入增益 `2.5`——环形 360° 高频融合，Issue #95），方案 A（零改动 SquashFS），与原厂小爱共存 | **音箱本机** `hm-core --slim`，回环 `127.0.0.1:8932` |
 | **目标 3A：小米小爱 Pro `LX06` 128 MB 瘦网关（实验性 · 需 NAS）** | `LX06` 128 MB 批次（`MemTotal < 180,000 kB`，约 118 MB RAM、`/tmp` 约 59 MiB） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 实验性仅网关瘦客户端：`hm-lx06-thin.tar.xz`（压缩 ~607 KB），不跑本机 `hm-core` 与 `hm-kws`，零改动 SquashFS *（尚未经 128 MB 真机验收）* | **局域网 NAS / 服务器上的全量 Docker `hm-core`**（带 Silero VAD，直连局域网 `:8932` 或 SSH 反向隧道） |
 | **目标 3B：小米小爱 Pro `LX06` 128 MB 无 NAS 单机纯 ASR（实验性 · 不推荐）** | `LX06` 128 MB 批次（`MemTotal < 180,000 kB`，无 NAS/服务器） | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | 实验性本机纯 ASR：`hm-core --slim`（`HM_VOICE_EVENTS=0`）+ `hm-gateway`，**跳过 `hm-kws`**；原厂小爱后仅剩 ~51 MiB 内存，极易高负载卡顿与唤醒困难 | **音箱本机** `hm-core --slim`，回环 `127.0.0.1:8932` *（不建议日常使用）* |
 
@@ -106,11 +108,11 @@
 # 1. 在 NAS / 服务器部署标准全量版 Docker hm-core（开启 HM_GATEWAY_ALLOW_LAN=1，并在 :8930 配对令牌）
 git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
 
-# 2. 免编译下载 v0.2.1 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
+# 2. 免编译下载 v0.3.0 瘦网关成品包并安装到 128 MB LX06（也可运行 ./tools/pack_lx06_bundle.sh --thin 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.0/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -127,11 +129,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 仅作无 NAS 场景的实验参考：跳过本地 `hm-kws`，在本机运行 **`hm-core --slim`（`HM_VOICE_EVENTS=0`）+ `hm-gateway` + `:8930` 控制台**（`/data` 需 ≥ `5.5 MiB` 空闲）。由于 `/tmp` 是内存盘且原厂小爱后仅剩 ~51 MiB 可用，128 MB 真机极易出现内存吃紧、load 过高和唤醒困难，**不建议当作日常主力方案**：
 
 ```bash
-# 1. 免编译下载 v0.2.1 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
+# 1. 免编译下载 v0.3.0 主包（也可运行 ./tools/pack_lx06_bundle.sh --standalone-asr 自行编译）
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.0/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz

@@ -34,14 +34,16 @@ This repository is the **Linux Embedded Multi-Board Hardware Gateway** in the un
 
 | Repository | Latest | Role | Connection |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.5.1`](https://github.com/yes999zc/home-mate/releases/tag/v0.5.1) | Sovereign Edge Brain (`hm-core`, full & `--slim` builds) + Vue 3 Web Console + `DisplayImage` API + Master Brain Agent delegation + Docker/NAS | Listens on Northbound v2 TCP `:8932` (loopback on device, or private LAN in Docker/NAS mode) |
-| **`yes999zc/home-mate-gateway-linux`** *(this repo)* | [`v0.2.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.2.1) | Unified Linux multi-board hardware voice gateway (Echo Dot 2 & Xiaomi LX06) | Owns ALSA capture/playback, multi-mic SpeexDSP AEC, dual-output STFT-ERB RES, local KWS sidecar (`wake_dur_ms` oneshot + local exit), LED rings, buttons, and non-invasive supervisors |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.0) | Sovereign Edge Brain (`hm-core`, full & `--slim` builds) + keyword classes & self-hear evidence + honest per-device audio EQ + Vue 3 Web Console + `DisplayImage` API + Master Brain Agent delegation + Docker/NAS + standalone `companion/android-core/` | Listens on Northbound v2 TCP `:8932` (loopback on device, or private LAN in Docker/NAS mode) |
+| **`yes999zc/home-mate-gateway-linux`** *(this repo)* | [`v0.3.0`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.0) | Unified Linux multi-board hardware voice gateway (Echo Dot 2 & Xiaomi LX06) | Owns ALSA capture/playback, multi-mic SpeexDSP AEC, dual-output STFT-ERB RES, sidecar-VAD-aligned local KWS (`wake_dur_ms` oneshot + local exit + `--kws-gain` + media-only `media_duck_db` duck), LED rings, buttons, and non-invasive supervisors |
 | **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** *(NEW)* | [`v0.1.1`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.1) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" paper-and-ink full-duplex S2S + `DisplayImage`, CubeBox 1.54", Headless) | Auto-discovers Core over UDP `:8933` and connects to TCP `:8932` |
 | **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.5.0`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.5.0) | Universal adaptive Android APK client & voice gateway (with **Xiao Rui Desktop Pet**) | Connects smart displays, 4-inch 86 wall panels, tablets, phones & spare old phones over LAN/Tailscale |
 
 **Strict Hardware & Acoustic Isolation**:
 - `hm-core` never embeds board drivers; Linux speakers live behind the `Hardware` trait, `DeviceProfile`, and Cargo board feature flags (`board-dot2`, `board-lx06`) with zero cross-board binary bloat.
 - **Per-family KWS isolation & `config_apply_v2`**: Hardware families are isolated cleanly so tuning one room never breaks another — **LX06** (`0.20 / 2.50`) and **Android** (`0.22 / 3.00`) carry dedicated hardware-class defaults, while **Dot2** ships with code/sidecar default `0.25 / 3.00` (and calibrated Dot2 field baseline `0.32 / 2.50`). Runtime KWS/EQ/LED/acoustics updates flow over Northbound **`config_apply_v2`** with deferred KWS reload receipts (`Persisted` -> `Active` only after `hm-kws` reports `ready`, 20 s monotonic timeout). Physical unit acoustics (volume cap, mix levels, VAD thresholds) are calibrated per unit and never copied across devices.
+- **Sidecar VAD block alignment & media-only duck (`v0.3.0` · G2)**: the `audio_chunk.vad_speech` flag is latched once per 80 ms block at a fixed point BEFORE the block reaches `hm-kws`, with a sidecar generation that marks every spawn/exit/restart as one `None` boundary block — the same speech edge can no longer land on different chunks depending on sidecar timing, and a restart cannot stitch a stale decision across the boundary (core falls back for exactly that block; the wire contract is unchanged). The acoustics block gains an optional `media_duck_db` (0 > dB >= -60): when configured AND a voice (TTS) stream overlaps a media stream, the mixer attenuates ONLY the media path by that factor — voice samples are never multiplied by the duck (bit-exact TTS, contract-tested), and media playing alone plays at full level. Unconfigured (`None`, the default for every existing unit) leaves the mixer arithmetic untouched.
+- **LX06 360° Ring Wake Fix (`v0.3.0` · Issue #95)**: on the 6-mic LX06 array the high band (> 1.4 kHz) now follows the strongest perimeter microphone after AEC (+2.5 dB hysteresis, 240 ms dwell, 10 ms cross-fade) instead of one fixed mic, which removes the acoustic shadow behind it; the KWS sidecar takes a soft-limited `--kws-gain` (`2.5` on LX06; Dot2 stays at `1.0`, a bit-exact passthrough proven sample by sample against the previous mixer). A stale `hm-kws` can no longer restart-loop the spotter: both launchers ask `hm-kws --version` first, the packers refuse a driver that does not match `kws/driver.c`, and the applied gain travels north as `kws_report.kws_gain` (shown in `devices[].kws.detail`).
 - **Music-Playback Wake & Exit Hardening (`v0.2.1` · Issue #13 RC-1..RC-4) + Full-Duplex STFT-ERB RES**:
   - **RC-1 (`lx06.rs`)**: Fixed LX06 reference/mic channel alignment to preserve near-end high-band speech consonants and sibilants during music playback.
   - **RC-2 (`aec/res.rs`, `capture.rs`)**: Single-FFT dual-output **STFT-ERB Residual Echo Suppressor (RES)** now runs during **half-duplex music playback** as well (`~24 dB` extra residual music/reverb/harmonic suppression fed to `hm-kws` & Silero VAD without clipping near-end wake words or musical noise), while cleanly preserving OLA tail across half-to-full mode transitions.
@@ -58,7 +60,7 @@ Before deploying to a Xiaomi AI Speaker Pro (`LX06`), always run `free -m` or `g
 | Target | Board / RAM | Architecture & Cargo Feature | Runtime Topology | Core Location & Link |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Amazon Echo Dot 2 (`dot2`)** | Echo Dot 2 (`AEOBC` / `RS03QR`), 512 MB RAM | `armv7-unknown-linux-musleabihf`<br/>`board-dot2` *(default)* + `clock32` | Full on-device sovereign runtime: Full `hm-core` + `hm-gateway` + local `hm-kws` (code default `0.25/3.00`; calibrated Dot2 baseline `0.32/2.50`), 7-mic + ch8 loopback AEC, 12-LED IS31FL3236 ring, A/B slot OTA | **On-device** full `hm-core` over loopback `127.0.0.1:8932` |
-| **2. Xiaomi AI Speaker Pro `LX06` 256 MB (`lx06-256m`, Verified)** | `LX06` (`MemTotal >= 180,000 kB`, ~241 MiB RAM, `/tmp` ~120 MiB) | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | Full on-device dual-wake runtime: `hm-core --slim` + `hm-gateway` + `hm-kws` (`0.20/2.50`, `gateway_vad`), Storage Scheme A (`/data` -> `/tmp`, zero SquashFS edits), coexists with stock XiaoAi | **On-device** `hm-core --slim` over loopback `127.0.0.1:8932` |
+| **2. Xiaomi AI Speaker Pro `LX06` 256 MB (`lx06-256m`, Verified)** | `LX06` (`MemTotal >= 180,000 kB`, ~241 MiB RAM, `/tmp` ~120 MiB) | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | Full on-device dual-wake runtime: `hm-core --slim` + `hm-gateway` + `hm-kws` (`0.20/2.50`, `gateway_vad`, KWS input gain `2.5` through 360° ring high-band fusion — Issue #95), Storage Scheme A (`/data` -> `/tmp`, zero SquashFS edits), coexists with stock XiaoAi | **On-device** `hm-core --slim` over loopback `127.0.0.1:8932` |
 | **3A. Xiaomi `LX06` 128 MB Thin Gateway *(Experimental · w/ NAS)*** | `LX06` 128 MB batch (`MemTotal < 180,000 kB`, ~118 MB RAM, `/tmp` ~59 MiB) | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | Experimental gateway-only thin client: `hm-lx06-thin.tar.xz` (~607 KB compressed), no local `hm-core` or `hm-kws`, zero SquashFS edits *(not yet verified on physical 128 MB hardware)* | **LAN NAS / Server running Full Docker `hm-core`** (with Silero VAD, direct LAN `:8932` or SSH tunnel) |
 | **3B. Xiaomi `LX06` 128 MB Standalone Pure-ASR *(Experimental · Not Recommended)*** | `LX06` 128 MB batch (`MemTotal < 180,000 kB`, no NAS/server) | `aarch64-unknown-linux-musl`<br/>`--no-default-features --features board-lx06` | Experimental on-device pure-ASR: `hm-core --slim` (`HM_VOICE_EVENTS=0`) + `hm-gateway`, **skips `hm-kws`**; RAM is extremely tight (~51 MiB free after stock XiaoAi) — prone to high load & poor wake | **On-device** `hm-core --slim` over loopback `127.0.0.1:8932` *(experimental only)* |
 
@@ -115,11 +117,11 @@ Runs only `hm-gateway` on the speaker (skipping `hm-core` and `hm-kws`), paired 
 # 1. Start standard FULL Docker hm-core on your NAS/server (HM_GATEWAY_ALLOW_LAN=1; pair token at :8930)
 git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
 
-# 2. Download prebuilt v0.2.1 thin assets (or build via ./tools/pack_lx06_bundle.sh --thin) & install
+# 2. Download prebuilt v0.3.0 thin assets (or build via ./tools/pack_lx06_bundle.sh --thin) & install
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.0/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -136,11 +138,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 Kept strictly for experimentation when no NAS/server is available: skips local `hm-kws` and runs **`hm-core --slim` (`HM_VOICE_EVENTS=0`) + `hm-gateway` + `:8930` Web Console** on the speaker (needs `>= 5.5 MiB` free on `/data`). Because `/tmp` is RAM-backed and stock XiaoAi leaves only ~51 MiB available, real 128 MB units frequently suffer memory pressure, high load, and poor wake reliability — **do not expect smooth daily operation**:
 
 ```bash
-# 1. Download prebuilt v0.2.1 main bundle (or build via ./tools/pack_lx06_bundle.sh --standalone-asr)
+# 1. Download prebuilt v0.3.0 main bundle (or build via ./tools/pack_lx06_bundle.sh --standalone-asr)
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.2.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.0/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz

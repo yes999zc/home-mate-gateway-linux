@@ -100,6 +100,58 @@ impl Pipeline {
         self.direct_clean_ref
     }
 
+    /// Enable 6-mic ring-only 360° high-band fusion (LX06: 6 perimeter mics
+    /// `ch0..5`, no physical top-centre mic `ch6`). Runs 6 independent SpeexDSP
+    /// MDF cancellers and performs dynamic post-AEC high-band selection across
+    /// `ch0..5` without disturbing linear AEC convergence.
+    pub fn set_ring_only_fusion(&mut self, ring_only: bool) {
+        if ring_only != self.fuse.is_ring_only() {
+            self.fuse = if ring_only {
+                fusion::ArrayMixer::new_ring_only()
+            } else {
+                fusion::ArrayMixer::new()
+            };
+        }
+    }
+
+    pub fn is_ring_only_fusion(&self) -> bool {
+        self.fuse.is_ring_only()
+    }
+
+    pub fn active_mic_channels(&self) -> usize {
+        if self.fuse.is_ring_only() {
+            fusion::PERIMETER_MICS
+        } else {
+            MIC_CHANNELS
+        }
+    }
+
+    /// The mic fact for the north link, built from the same numbers as the
+    /// boot log: how many cancellers report, and which fusion and dealias
+    /// regime runs. The reconnect report used to say "7mic … dealias armed"
+    /// on every board, which was false on the LX06 (6 cancellers, direct
+    /// hardware reference) — a reported fact must be the board's own.
+    pub fn report_detail(&self, tail_ms: usize, frame_ms: usize) -> String {
+        let fusion_mode = if self.fuse.is_ring_only() {
+            "6-mic ring-360"
+        } else {
+            "7-mic centre"
+        };
+        let dealias = if self.is_direct_clean_ref() {
+            "direct-hw-ref"
+        } else {
+            "armed"
+        };
+        format!(
+            "aec=on:{}mic-speex tail={tail_ms}ms frame={frame_ms}ms +fusion(33t/1.4kHz {fusion_mode}, dealias {dealias})",
+            self.active_mic_channels()
+        )
+    }
+
+    pub fn selected_high_mic(&self) -> usize {
+        self.fuse.selected_high_mic()
+    }
+
     pub fn dealias_stats(&self) -> dealias::Stats {
         if self.direct_clean_ref {
             dealias::Stats {
@@ -158,14 +210,18 @@ impl Pipeline {
             };
             ref_all.extend_from_slice(&cleaned);
             // Per-mic cancellation on this sub-frame.
-            for m in 0..MIC_CHANNELS {
+            let active_mics = self.active_mic_channels();
+            for m in 0..active_mics {
                 for (i, s) in block[f * FRAME..(f + 1) * FRAME].iter().enumerate() {
                     self.mic_frames[m][i] = s[m];
                 }
                 self.cancellers[m].process(&mut self.mic_frames[m], &cleaned);
             }
-            // Fuse the seven CLEANED channels.
-            let chans: Vec<&[i16]> = self.mic_frames.iter().map(|v| v.as_slice()).collect();
+            // Fuse the active CLEANED channels (7 mics on Dot2, 6 perimeter mics on LX06).
+            let chans: Vec<&[i16]> = self.mic_frames[..active_mics]
+                .iter()
+                .map(|v| v.as_slice())
+                .collect();
             let out_slice = &mut out[f * FRAME..(f + 1) * FRAME];
             self.fuse.process(&chans, out_slice);
         }
@@ -265,5 +321,67 @@ mod tests {
         }
         assert!(wd.is_degraded());
         assert_eq!(wd.observe(false, -120.0, -18.0), (true, true));
+    }
+
+    /// Issue #95: ring-only Pipeline runs 6 independent SpeexDSP MDF cancellers
+    /// (`ch0..5`) and selects the strongest post-AEC perimeter mic for high-band
+    /// (`> 1.4 kHz`), eliminating the 180° shadow behind `ch0` while leaving
+    /// Dot2's 7-mic physical centre-mic pipeline untouched.
+    #[test]
+    fn pipeline_ring_only_mode_recovers_180_deg_shadow_while_preserving_dot2_default() {
+        let (dot2, _) = Pipeline::new(TAIL);
+        assert!(!dot2.is_ring_only_fusion());
+        assert_eq!(dot2.active_mic_channels(), MIC_CHANNELS);
+        assert_eq!(dot2.selected_high_mic(), CENTRE_CHANNEL);
+
+        let (mut lx06, _) = Pipeline::new(TAIL);
+        lx06.set_direct_clean_ref(true);
+        lx06.set_ring_only_fusion(true);
+        assert!(lx06.is_ring_only_fusion());
+        assert_eq!(lx06.active_mic_channels(), fusion::PERIMETER_MICS);
+
+        // 3 blocks × 1280 samples = 240 ms of 3.5 kHz speech arriving from ch3
+        // (180° opposite ch0, where ch0 is attenuated by -12 dB) with silent ref.
+        const BLOCK: usize = 1280;
+        let mut last_out = vec![0i16; BLOCK];
+        let mut ch3_ref = Vec::with_capacity(BLOCK);
+        for blk in 0..3 {
+            let mut input = vec![[0i16; 9]; BLOCK];
+            ch3_ref.clear();
+            for (i, row) in input.iter_mut().enumerate() {
+                let sample_idx = blk * BLOCK + i;
+                let t = sample_idx as f64 / SAMPLE_RATE as f64;
+                for (c, slot) in row.iter_mut().take(fusion::PERIMETER_MICS).enumerate() {
+                    let diff = c.abs_diff(3);
+                    let steps = diff.min(fusion::PERIMETER_MICS - diff);
+                    let atten = match steps {
+                        0 => 1.0,
+                        1 => 0.70,
+                        2 => 0.40,
+                        _ => 0.25,
+                    };
+                    let phase = (c as f64) * std::f64::consts::PI / 3.0;
+                    *slot =
+                        ((2.0 * std::f64::consts::PI * 3500.0 * t + phase).sin() * 8000.0 * atten)
+                            .round() as i16;
+                }
+                // Even if ch6 carries the shadowed ch0 pad, ring-only ignores it.
+                row[6] = row[0];
+                ch3_ref.push(row[3]);
+            }
+            let (_cleaned_ref, locked) = lx06.process(&input, &mut last_out);
+            assert!(locked, "direct_clean_ref must stay locked");
+        }
+        assert_eq!(lx06.selected_high_mic(), 3);
+        let rms = |xs: &[i16]| -> f64 {
+            let sq: f64 = xs.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            (sq / xs.len() as f64).sqrt()
+        };
+        let target_rms = rms(&ch3_ref[128..]);
+        let out_rms = rms(&last_out[128..]);
+        assert!(
+            out_rms > 0.85 * target_rms,
+            "LX06 ring-only Pipeline collapsed 180° speech at ch3: target={target_rms:.1} out={out_rms:.1}"
+        );
     }
 }

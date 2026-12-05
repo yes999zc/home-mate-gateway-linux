@@ -422,8 +422,15 @@ fetch_kws_if_needed() {
     fi
 }
 
+prune_tmpfs_voice_events() {
+    ls -1t /tmp/hm-voice-events/voice-events-*.jsonl 2>/dev/null | sed '1,2d' | while IFS= read -r f; do
+        rm -f "$f" 2>/dev/null || true
+    done
+}
+
 init_state_if_needed() {
     mkdir -p "$HM_STATE_DIR" /tmp/hm-voice-events
+    prune_tmpfs_voice_events
     if [ ! -L "$HM_STATE_DIR/voice-events" ]; then
         rm -rf "$HM_STATE_DIR/voice-events"
         ln -s /tmp/hm-voice-events "$HM_STATE_DIR/voice-events"
@@ -527,7 +534,7 @@ supervise_tick() {
         # hm-core --slim (HM_VOICE_EVENTS=0 to protect 58 MB /tmp, energy VAD +
         # cloud proactive_asr_wake) + hm-gateway over loopback without local hm-kws.
         if ! pidof hm-core >/dev/null 2>&1; then
-            HM_DATA_DIR="$HM_STATE_DIR" HM_BIND="0.0.0.0:8930" HM_GATEWAY_BIND="127.0.0.1:8932" \
+            HM_PROFILE=lx06 HM_DATA_DIR="$HM_STATE_DIR" HM_BIND="0.0.0.0:8930" HM_GATEWAY_BIND="127.0.0.1:8932" \
                 HM_WEB_DIR="$HM_RUN_DIR/web" HM_VOICE_EVENTS=0 \
                 HM_LOOP_DIR=/tmp/hm-loop "$HM_RUN_DIR/hm-core" >> "$CORE_LOG" 2>&1 &
         fi
@@ -551,7 +558,7 @@ supervise_tick() {
     fi
 
     if ! pidof hm-core >/dev/null 2>&1; then
-        HM_DATA_DIR="$HM_STATE_DIR" HM_BIND="0.0.0.0:8930" HM_GATEWAY_BIND="127.0.0.1:8932" \
+        HM_PROFILE=lx06 HM_DATA_DIR="$HM_STATE_DIR" HM_BIND="0.0.0.0:8930" HM_GATEWAY_BIND="127.0.0.1:8932" \
             HM_WEB_DIR="$HM_RUN_DIR/web" HM_SILERO_VAD="$HM_RUN_DIR/silero_vad.onnx" \
             HM_LOOP_DIR=/tmp/hm-loop "$HM_RUN_DIR/hm-core" >> "$CORE_LOG" 2>&1 &
     fi

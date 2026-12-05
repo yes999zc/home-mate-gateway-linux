@@ -1,0 +1,22 @@
+# frozen by tools/fusion_golden_gen/gen.sh from main@56b8aa4035f3 fusion.rs lines 15-119; do not edit
+silence prod320 11253a7d791ea325 0 0 0 0 0
+silence block1280 11253a7d791ea325 0 0 0 0 0
+silence uneven 11253a7d791ea325 0 0 0 0 0
+dc_step prod320 cddde9ef19920fc1 0 0 0 1111 1111
+dc_step block1280 cddde9ef19920fc1 0 0 0 1111 1111
+dc_step uneven cddde9ef19920fc1 0 0 0 1111 1111
+coherent_saw_300hz prod320 b8a39f23992f3258 0 0 3500 -5000 3200
+coherent_saw_300hz block1280 b8a39f23992f3258 0 0 3500 -5000 3200
+coherent_saw_300hz uneven b8a39f23992f3258 0 0 3500 -5000 3200
+centre_4khz_square prod320 35aded84c8f0283e 0 -10 11996 11996 -11996
+centre_4khz_square block1280 35aded84c8f0283e 0 -10 11996 11996 -11996
+centre_4khz_square uneven 35aded84c8f0283e 0 -10 11996 11996 -11996
+staggered_saw prod320 b841122da5572b86 0 4 9024 -272 -1375
+staggered_saw block1280 b841122da5572b86 0 4 9024 -272 -1375
+staggered_saw uneven b841122da5572b86 0 4 9024 -272 -1375
+noise_fullscale prod320 66dfa9407231f6cf 555 24 30308 -18151 32767
+noise_fullscale block1280 66dfa9407231f6cf 555 24 30308 -18151 32767
+noise_fullscale uneven 66dfa9407231f6cf 555 24 30308 -18151 32767
+small_amplitude_rounding prod320 27c9140d2b357f64 0 0 -3 2 1
+small_amplitude_rounding block1280 27c9140d2b357f64 0 0 -3 2 1
+small_amplitude_rounding uneven 27c9140d2b357f64 0 0 -3 2 1

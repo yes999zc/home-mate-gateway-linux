@@ -309,6 +309,7 @@ pub(super) async fn serve_link(
                     local_exit: st.local_exit,
                     threshold: st.threshold,
                     score: st.score,
+                    kws_gain: st.kws_gain,
                 }
             };
             tx.send_ctrl(report);
@@ -329,11 +330,11 @@ pub(super) async fn serve_link(
                 sample_rate: Some(CAP_RATE),
                 channels: Some(channels),
                 detail: if role.cfg.aec {
-                    Some(format!(
-                        "aec=on:7mic-speex tail={}ms frame={}ms +fusion(dealias armed)",
-                        role.cfg.aec_tail * 1000 / CAP_RATE as usize,
-                        aec::FRAME * 1000 / CAP_RATE as usize
-                    ))
+                    Some(
+                        lock_or_fault(&role.shared, Some(&role.fault), "north.shared")
+                            .aec_detail
+                            .clone(),
+                    )
                 } else {
                     None
                 },

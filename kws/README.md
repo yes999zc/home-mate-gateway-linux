@@ -26,6 +26,44 @@ WAKE-word positive therefore never stops or
 starts anything on its own; a false retreat-word positive costs one silence,
 never a semantics execution.
 
+## Parent watchdog (2026-12-05)
+
+`run.sh` forks a small POSIX-sh watcher right before it `exec`s `hm-kws` (the
+fork survives the exec: it is a separate process). It watches the gateway pid
+that spawned the launcher and kills the driver once that pid is gone. A
+healthy driver exits by itself via stdin EOF when the gateway dies; the
+watchdog exists for what does not self-terminate — launcher scripts that
+never read stdin (the test fixtures: six `/bin/sh .../kws/run.sh` orphans
+under pid 1, 2026-12-05) and drivers wedged so they no longer act on EOF
+(the 2026-11-14 muted-device `read()` class) — and for the SIGKILL / panic /
+abandonment cases where nobody signals the driver at all.
+
+- The watcher releases stdin/stdout/stderr, so it never holds the gateway's
+  event pipe open past the driver's death; the stdin/stdout feeding contract
+  is unchanged.
+- It exits by itself as soon as the driver is gone, so a deploy reload never
+  accumulates stray watchers. It also treats zombie parents (`kill -0` still
+  answers them) and recycled parent pids (process-name snapshot compare) as
+  dead, skipping those checks wherever the platform cannot answer (no
+  `/proc`, BusyBox `ps` rejects `-p`).
+- Knobs, all validated as whole numbers with the default substituted
+  otherwise (a bad or zero tick cannot hot-spin the watcher):
+  `HM_KWS_WATCHDOG_FIRST_TICK` (default 1s, the first re-check),
+  `HM_KWS_WATCHDOG_TICK` (default 5s, the steady-state poll) and
+  `HM_KWS_WATCHDOG_GRACE` (default 2s, the SIGTERM → SIGKILL escalation
+  window, polled at 1 s steps so the wait ends within ~1 s of the driver's
+  actual death).
+- INVARIANT: watchdog plumbing can never prevent driver start — if the
+  parent pid cannot be determined (unset/zero/non-numeric `PPID` and no
+  `/proc/$$/stat`), the watcher is skipped and the driver is `exec`'d
+  directly.
+
+The block between the `hm-kws parent watchdog: BEGIN/END` markers in
+`run.sh` is canonical: `deploy/lx06/kws-run.sh` mirrors it byte-for-byte
+(both checked by `tools/kws_watchdog_test.sh`) and the Rust contract-test
+fixtures extract it verbatim, so the fixture watchdog can never diverge
+from production.
+
 ## Build
 
 ```bash
@@ -69,16 +107,43 @@ stdout, one JSON object per line:
 
 | event | fields |
 |---|---|
-| `ready` | `load_ms`, `threshold`, `score`, `trailing_blanks`, `threads`, `cpu` |
-| `keyword` | `keyword`, `fed_samples`, `fed_ms`, `last_token_s`, `detect_ms`, `wall_ms`, `n` |
-| `exit` | `fed_samples`, `detections`, `uptime_ms` |
-| `error` | `stage` (`load`/`stream`) |
+| `ready` | `load_ms`, `threshold`, `score`, `l2_threshold`, `l2_score`, `kws_gain`, `trailing_blanks`, `threads`, `cpu`, `vad`, `vad_gain` |
+| `keyword` | `keyword`, `fed_samples`, `fed_ms`, `last_token_s`, `lag_ms`, `wake_dur_ms`, `max_gap_ms`, `tier`, `l2_passed`, `l2_ms`, `wall_ms`, `n` |
+| `exit` | `fed_samples`, `detections`, `vad_misses`, `vad_audible_misses`, `uptime_ms` |
+| `error` | `stage` (`load`/`stream`/`keywords`) |
 
-Exit codes: 0 = stdin EOF or SIGTERM, 2 = model/stream creation failure.
+Exit codes: 0 = stdin EOF, SIGTERM or `--version`; 2 = model/stream failure, **or an
+unknown option / bad argument** (before anything is read).
 
 `fed_ms` is the stream position at detection (useful for diagnostics).
-`last_token_s`/`detect_ms` come from the model's own token timestamps and are
-**not** reliable on this stream (they report 0.84 s where the acoustic phrase
-ends at 2.5 s) — do not use them for latency claims. Real latency is measured
+`last_token_s` comes from the model's own token timestamps and is **not**
+reliable on this stream (it reports 0.84 s where the acoustic phrase ends at
+2.5 s) — do not use it for latency claims. `detect_ms` was removed on
+2026-11-15 for the same reason. Real latency is measured
 off the firmware's aligned pre/post measurement tracks
 (`tools/kws_latency_report.py`).
+
+## Options the launcher negotiates
+
+`hm-kws --version` prints `hm-kws <Cargo.toml version> caps=<capabilities>` and
+exits 0 (`caps` is `kws-gain` today). Both launchers — `kws/run.sh` on Dot2 and
+`deploy/lx06/kws-run.sh` — ask it before passing `--kws-gain`, because a driver
+built before that flag rejects unknown options with exit 2 and the supervisor
+would restart-loop it:
+
+- Dot2 never passes `--kws-gain` unless `HM_KWS_GAIN` is set to something other
+  than `1` (the driver default `1.0` is an exact passthrough).
+- LX06 asks for `2.5` (override: `HM_KWS_GAIN`). With an older driver it runs at
+  unity gain and says so on stderr; the gateway repeats it in `kws_report.detail`.
+
+`--vad-miss-rms-dbfs` (default `-50.0`) gates the `[kws] vad_miss` diagnostic: a
+speech segment of at least 300 ms — by sample count, so it also fires offline —
+that ends without a hit is logged only when the RMS the model consumed is at or
+above the threshold (`class=audible`). `exit` reports `vad_misses` and
+`vad_audible_misses` separately.
+
+Pack-time gate: `kws/check.sh <repo> <launcher> <driver> [--require-provenance]`
+refuses a driver that lacks any option its launcher passes, or whose
+`<driver>.build.json` (written by `kws/build.sh`) does not match `kws/driver.c`.
+`kws/assemble.sh` and `tools/pack_lx06_bundle.sh` both call it. `tools/kws_driver_test.sh`
+compiles `kws/driver.c` against `kws/stub_sherpa.c` and smoke-runs it in CI.

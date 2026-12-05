@@ -340,6 +340,11 @@ pub struct SavedAcoustics {
     pub onset_threshold_dbfs: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mic_gain_offset_db: Option<f32>,
+    /// G2 media-only duck depth in dB (0 > db >= -60). `None` = the duck is
+    /// not configured and the mixer never changes the media path. Additive:
+    /// older `acoustics_config.json` files load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_duck_db: Option<f32>,
 }
 
 pub fn load_acoustics(state_dir: &Path) -> Option<SavedAcoustics> {
@@ -718,6 +723,9 @@ pub struct ValidatedAcoustics {
     pub mix_gain: f32,
     pub onset_threshold_dbfs: f32,
     pub mic_gain_offset_db: Option<f32>,
+    /// G2 media-only duck depth (dB). `None` = feature inert: the playback
+    /// mixer never changes the media path.
+    pub media_duck_db: Option<f32>,
     pub normalized: serde_json::Value,
 }
 
@@ -729,6 +737,11 @@ struct AcousticsInput {
     onset_threshold_dbfs: f32,
     #[serde(default)]
     mic_gain_offset_db: Option<f32>,
+    /// G2 media-only duck depth in dB. Must be finite with 0 > db >= -60
+    /// (a 0 dB duck is a no-op and would only blur receipts; deeper than
+    /// -60 dB is inaudible-by-design and better expressed as a stop).
+    #[serde(default)]
+    media_duck_db: Option<f32>,
 }
 
 pub fn validate_acoustics(values: &serde_json::Value) -> Result<ValidatedAcoustics, Vec<String>> {
@@ -764,20 +777,35 @@ pub fn validate_acoustics(values: &serde_json::Value) -> Result<ValidatedAcousti
             ));
         }
     }
+    if let Some(db) = input.media_duck_db {
+        // Strictly below 0 dB: 0 ducks nothing, above 0 would BOOST media.
+        if !db.is_finite() || !(-60.0..0.0).contains(&db) {
+            errors.push(format!(
+                "media_duck_db {db} out of range -60.0..0.0 exclusive"
+            ));
+        }
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
-    let normalized = serde_json::json!({
+    // `media_duck_db` is echoed only when configured, matching the
+    // `SavedAcoustics` serialization (additive: older receipts keep their
+    // exact shape).
+    let mut normalized = serde_json::json!({
         "volume_cap": input.volume_cap,
         "mix_gain": input.mix_gain,
         "onset_threshold_dbfs": input.onset_threshold_dbfs,
         "mic_gain_offset_db": input.mic_gain_offset_db,
     });
+    if let Some(db) = input.media_duck_db {
+        normalized["media_duck_db"] = serde_json::json!(db);
+    }
     Ok(ValidatedAcoustics {
         volume_cap: input.volume_cap,
         mix_gain: input.mix_gain,
         onset_threshold_dbfs: input.onset_threshold_dbfs,
         mic_gain_offset_db: input.mic_gain_offset_db,
+        media_duck_db: input.media_duck_db,
         normalized,
     })
 }
@@ -948,6 +976,50 @@ mod tests {
             "onset_threshold_dbfs": 5.0
         }))
         .is_err());
+    }
+
+    /// G2 media-only duck: `media_duck_db` is optional and strictly negative.
+    #[test]
+    fn acoustics_validation_bounds_the_media_duck_depth() {
+        // Absent: feature inert, and the echo omits the key.
+        let none = validate_acoustics(&json!({
+            "volume_cap": 0.8,
+            "mix_gain": 1.0,
+            "onset_threshold_dbfs": -42.0
+        }))
+        .unwrap();
+        assert_eq!(none.media_duck_db, None);
+        assert!(none.normalized.get("media_duck_db").is_none());
+
+        // A valid depth round-trips into the echo.
+        let some = validate_acoustics(&json!({
+            "volume_cap": 0.8,
+            "mix_gain": 1.0,
+            "onset_threshold_dbfs": -42.0,
+            "media_duck_db": -12.0
+        }))
+        .unwrap();
+        assert_eq!(some.media_duck_db, Some(-12.0));
+        assert_eq!(some.normalized["media_duck_db"], json!(-12.0));
+
+        // 0 dB ducks nothing; above 0 would BOOST media; -60 is the floor.
+        for bad in [0.0, 6.0, -60.5, -1e9] {
+            assert!(validate_acoustics(&json!({
+                "volume_cap": 0.8,
+                "mix_gain": 1.0,
+                "onset_threshold_dbfs": -42.0,
+                "media_duck_db": bad
+            }))
+            .is_err());
+        }
+        // The -60.0 boundary is accepted.
+        assert!(validate_acoustics(&json!({
+            "volume_cap": 0.8,
+            "mix_gain": 1.0,
+            "onset_threshold_dbfs": -42.0,
+            "media_duck_db": -60.0
+        }))
+        .is_ok());
     }
 
     #[test]

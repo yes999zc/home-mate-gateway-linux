@@ -58,6 +58,7 @@ pub(super) fn handle_kws_lifecycle(
                 load_ms,
                 threshold,
                 score,
+                kws_gain,
                 loaded_hash,
                 local_exit,
             } => {
@@ -80,6 +81,7 @@ pub(super) fn handle_kws_lifecycle(
                     "loaded_hash": loaded_hash,
                     "loaded_threshold": threshold,
                     "loaded_score": score,
+                    "loaded_kws_gain": kws_gain,
                     "local_exit": local_exit,
                     "detail": pending.detail,
                 }));
@@ -219,7 +221,7 @@ impl Role {
         let mut bounds = serde_json::json!({
             "audio_eq": { "max_bands": 10, "freq_hz": [20.0, 16000.0], "gain_db": [-18.0, 18.0], "q": [0.3, 8.0] },
             "led": { "minute": [0, 1439], "brightness_pct": [0, 100], "rotation": [0, 11], "tz_offset_minutes": [-720, 840] },
-            "acoustics": { "volume_cap": [0.0, 1.0], "mix_gain": [0.05, 2.0], "onset_threshold_dbfs": [-120.0, 0.0], "mic_gain_offset_db": [-24.0, 24.0] },
+            "acoustics": { "volume_cap": [0.0, 1.0], "mix_gain": [0.05, 2.0], "onset_threshold_dbfs": [-120.0, 0.0], "mic_gain_offset_db": [-24.0, 24.0], "media_duck_db": [-60.0, 0.0] },
         });
         if self.cfg.kws {
             block_schemas["kws"] = serde_json::json!(1);
@@ -1139,6 +1141,7 @@ impl Role {
                     mix_gain: v.mix_gain,
                     onset_threshold_dbfs: v.onset_threshold_dbfs,
                     mic_gain_offset_db: v.mic_gain_offset_db,
+                    media_duck_db: v.media_duck_db,
                 };
                 if let Err(e) = config_journal::save_acoustics(&self.cfg.state_dir, &saved) {
                     let r = make_receipt(
@@ -1161,6 +1164,10 @@ impl Role {
                     sh.volume_cap = v.volume_cap;
                     sh.mix_gain = v.mix_gain;
                     sh.vad_threshold = v.onset_threshold_dbfs;
+                    // G2 media-only duck: the depth reaches the mixer as a
+                    // precomputed linear gain; `None` keeps the media path
+                    // untouched. Voice samples are never multiplied by it.
+                    sh.media_duck_gain = v.media_duck_db.map(playback::media_duck_gain);
                     // `mic_gain_offset_db` is persisted in `acoustics_config.json`
                     // and echoed in `active_values` for Core wake-arbitration
                     // calibration; gateway wire RMS intentionally stays raw.

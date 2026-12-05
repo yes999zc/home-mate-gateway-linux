@@ -278,7 +278,7 @@ fn tmpfs_free(dir: &str) -> u64 {
 /// `statx`, which this 3.18 kernel does not implement in its AArch32 compat
 /// table, so every check costs a full register dump on the serial console.
 /// That is the same amplifier that made the clock_gettime64 traps reset the
-/// board (src/clock32.rs, docs/d/p0-watchdog-resets-20261109.md). This runs
+/// board (src/clock32.rs, internal note p0-watchdog-resets-20261109.md). This runs
 /// twice per playback (play + capture thread), so it is worth keeping off.
 pub(super) fn probe_armed() -> bool {
     let dir = std::env::var("HM_LOOP_DIR").unwrap_or_else(|_| "/run/hm-loop".into());

@@ -39,6 +39,7 @@ mod generation_tests;
 pub mod jack;
 mod keywords;
 pub mod kws;
+mod kws_vad;
 pub mod leds;
 pub mod loudness;
 #[cfg(feature = "board-lx06")]
@@ -57,6 +58,7 @@ pub mod profile;
 pub mod resample;
 mod role;
 mod role_events;
+mod shared_state;
 #[cfg(test)]
 mod tests;
 mod wifi;

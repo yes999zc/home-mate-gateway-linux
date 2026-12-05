@@ -232,23 +232,27 @@ async fn config_apply_kws_defers_active_until_sidecar_ready_and_reports_failed_o
     )
     .unwrap();
     let run_sh = kws_dir.join("run.sh");
+    // The `while [ ! -f release.flag ]` wait is UNBOUNDED: a test binary
+    // killed by a signal before the flag lands would leave this fixture
+    // looping under pid 1 forever - worse than the retreat fixture's bounded
+    // 20-minute loop. The preamble's parent watchdog is what closes that.
     std::fs::write(
         &run_sh,
-        "#!/bin/sh\n\
-         d=$(dirname \"$0\")\n\
-         if [ ! -f \"$d/kw.txt\" ]; then\n\
-           echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
-           exec sleep 30\n\
-         fi\n\
-         if [ -f \"$d/fail.flag\" ]; then\n\
-           echo '{\"event\":\"error\",\"stage\":\"load\"}'\n\
-           exit 2\n\
-         fi\n\
-         while [ ! -f \"$d/release.flag\" ]; do\n\
-           sleep 0.05\n\
-         done\n\
-         echo '{\"event\":\"ready\",\"load_ms\":12,\"threshold\":0.28,\"score\":2.7}'\n\
-         exec sleep 30\n",
+        kws_fixture_run_sh_preamble()
+            + "d=$(dirname \"$0\")\n\
+               if [ ! -f \"$d/kw.txt\" ]; then\n\
+               echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
+               exec sleep 30\n\
+               fi\n\
+               if [ -f \"$d/fail.flag\" ]; then\n\
+               echo '{\"event\":\"error\",\"stage\":\"load\"}'\n\
+               exit 2\n\
+               fi\n\
+               while [ ! -f \"$d/release.flag\" ]; do\n\
+               sleep 0.05\n\
+               done\n\
+               echo '{\"event\":\"ready\",\"load_ms\":12,\"threshold\":0.28,\"score\":2.7}'\n\
+               exec sleep 30\n",
     )
     .unwrap();
     std::fs::set_permissions(&run_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -435,20 +439,22 @@ async fn config_apply_kws_overlapping_request_supersedes_pending_and_activates_n
     )
     .unwrap();
     let run_sh = kws_dir.join("run.sh");
+    // Unbounded `while [ ! -f release.flag ]` wait: same orphan exposure as
+    // audit-kws-defer, so the same fixture watchdog preamble applies.
     std::fs::write(
         &run_sh,
-        "#!/bin/sh\n\
-         trap 'exit 0' TERM INT\n\
-         d=$(dirname \"$0\")\n\
-         if [ ! -f \"$d/kw.txt\" ]; then\n\
-           echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
-           exec sleep 30\n\
-         fi\n\
-         while [ ! -f \"$d/release.flag\" ]; do\n\
-           sleep 0.05\n\
-         done\n\
-         echo '{\"event\":\"ready\",\"load_ms\":17,\"threshold\":0.31,\"score\":2.6}'\n\
-         exec sleep 30\n",
+        kws_fixture_run_sh_preamble()
+            + "trap 'exit 0' TERM INT\n\
+               d=$(dirname \"$0\")\n\
+               if [ ! -f \"$d/kw.txt\" ]; then\n\
+               echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
+               exec sleep 30\n\
+               fi\n\
+               while [ ! -f \"$d/release.flag\" ]; do\n\
+               sleep 0.05\n\
+               done\n\
+               echo '{\"event\":\"ready\",\"load_ms\":17,\"threshold\":0.31,\"score\":2.6}'\n\
+               exec sleep 30\n",
     )
     .unwrap();
     std::fs::set_permissions(&run_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -640,20 +646,22 @@ async fn config_apply_kws_timeout_settles_failed_without_waiting_20s() {
     )
     .unwrap();
     let run_sh = kws_dir.join("run.sh");
+    // Unbounded `while [ ! -f late_ready.flag ]` wait: same orphan exposure
+    // as audit-kws-defer, so the same fixture watchdog preamble applies.
     std::fs::write(
         &run_sh,
-        "#!/bin/sh\n\
-         trap 'exit 0' TERM INT\n\
-         d=$(dirname \"$0\")\n\
-         if [ ! -f \"$d/kw.txt\" ]; then\n\
-           echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
-           exec sleep 30\n\
-         fi\n\
-         while [ ! -f \"$d/late_ready.flag\" ]; do\n\
-           sleep 0.05\n\
-         done\n\
-         echo '{\"event\":\"ready\",\"load_ms\":99,\"threshold\":0.25,\"score\":3.0}'\n\
-         exec sleep 30\n",
+        kws_fixture_run_sh_preamble()
+            + "trap 'exit 0' TERM INT\n\
+               d=$(dirname \"$0\")\n\
+               if [ ! -f \"$d/kw.txt\" ]; then\n\
+               echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
+               exec sleep 30\n\
+               fi\n\
+               while [ ! -f \"$d/late_ready.flag\" ]; do\n\
+               sleep 0.05\n\
+               done\n\
+               echo '{\"event\":\"ready\",\"load_ms\":99,\"threshold\":0.25,\"score\":3.0}'\n\
+               exec sleep 30\n",
     )
     .unwrap();
     std::fs::set_permissions(&run_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -779,22 +787,32 @@ async fn retreat_keyword_emits_local_exit_flushed_strictly_before_keyword() {
     )
     .unwrap();
     let run_sh = kws_dir.join("run.sh");
+    // This fixture loops for ~20-25 minutes (24000 x 50ms iterations plus
+    // sleep overhead) - far longer than the test. The parent watchdog
+    // preamble is what keeps a signal-killed test binary from leaving it
+    // behind under pid 1 (the 2026-12-05 orphan leak).
     std::fs::write(
         &run_sh,
-        "#!/bin/sh\n\
-         d=$(dirname \"$0\")\n\
-         echo '{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}'\n\
-         while true; do\n\
-           if [ -f \"$d/fire_idle.flag\" ]; then\n\
-             rm -f \"$d/fire_idle.flag\"\n\
-             echo '{\"event\":\"keyword\",\"keyword\":\"停止播放\",\"fed_ms\":160,\"lag_ms\":0}'\n\
-           fi\n\
-           if [ -f \"$d/fire_play.flag\" ]; then\n\
-             rm -f \"$d/fire_play.flag\"\n\
-             echo '{\"event\":\"keyword\",\"keyword\":\"停止播放\",\"fed_ms\":1200,\"lag_ms\":0}'\n\
-           fi\n\
-           sleep 0.05\n\
-         done\n",
+        format!(
+            "{}\
+             d=$(dirname \"$0\")\n\
+             echo '{{\"event\":\"ready\",\"load_ms\":1,\"threshold\":0.25,\"score\":3.0}}'\n\
+             i=0\n\
+             while true; do\n\
+               i=$((i+1))\n\
+               [ \"$i\" -ge 24000 ] && exit 0\n\
+               if [ -f \"$d/fire_idle.flag\" ]; then\n\
+                 rm -f \"$d/fire_idle.flag\"\n\
+                 echo '{{\"event\":\"keyword\",\"keyword\":\"停止播放\",\"fed_ms\":160,\"lag_ms\":0}}'\n\
+               fi\n\
+               if [ -f \"$d/fire_play.flag\" ]; then\n\
+                 rm -f \"$d/fire_play.flag\"\n\
+                 echo '{{\"event\":\"keyword\",\"keyword\":\"停止播放\",\"fed_ms\":1200,\"lag_ms\":0}}'\n\
+               fi\n\
+               sleep 0.05\n\
+             done\n",
+            kws_fixture_run_sh_preamble(),
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&run_sh, std::fs::Permissions::from_mode(0o755)).unwrap();

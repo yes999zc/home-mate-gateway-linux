@@ -2,7 +2,7 @@ from pathlib import Path
 #!/usr/bin/env python3
 """D-stage 1.1 acceptance: loudness chain under the T5 criterion.
 
-The T5 A/B (`docs/d/evidence/t5-vol-ab-20261110.tsv`) showed the deployed
+The T5 A/B (`internal note evidence/t5-vol-ab-20261110.tsv`) showed the deployed
 loudness ladder made the device interrupt ITSELF at high volume: 4 false
 near-end fires in 56 s of stimulus-free speech at 84/127, 0 with
 `--loudness off`. The limiter's per-sample gain steps (fixed 2026-11-10)

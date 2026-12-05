@@ -56,7 +56,7 @@ impl LedRing {
     /// Deliberately uses `access(2)` + `open/read` with a FIXED buffer:
     /// `Path::exists()`/`metadata()` go through statx (397 on armv7), which
     /// this 3.18 kernel's compat table lacks — the P0 watchdog root cause
-    /// (docs/d/p0-watchdog-resets-20261109.md). No new syscalls here.
+    /// (internal note p0-watchdog-resets-20261109.md). No new syscalls here.
     pub fn with_calibrated_map(frame_path: &str, map_path: &Path) -> LedRing {
         let mut l = LedRing::new(frame_path);
         if let Some(map) = load_map(map_path) {

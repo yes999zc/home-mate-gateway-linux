@@ -137,8 +137,12 @@ async fn kws_guard_retains_healthy_near_end_and_rejects_zero_reference_without_s
     std::fs::create_dir_all(sidecar.join("model")).unwrap();
     std::fs::write(sidecar.join("model/tokens.txt"), "n 1\ni 2\n").unwrap();
     let launcher = sidecar.join("run.sh");
+    // Unbounded `while dd` feed loop: a signal-killed test binary would
+    // leave it looping under pid 1 forever, so the fixture watchdog preamble
+    // (parent watchdog, support::kws_fixture_run_sh_preamble) applies.
     std::fs::write(&launcher,
-        "#!/bin/sh\necho '{\"event\":\"ready\",\"load_ms\":1}'\nn=0\nwhile dd bs=2560 count=1 of=/dev/null 2>/dev/null; do\nn=$((n+80))\necho \"{\\\"event\\\":\\\"keyword\\\",\\\"keyword\\\":\\\"hello\\\",\\\"fed_ms\\\":$n,\\\"lag_ms\\\":0}\"\ndone\n"
+        kws_fixture_run_sh_preamble()
+            + "echo '{\"event\":\"ready\",\"load_ms\":1}'\nn=0\nwhile dd bs=2560 count=1 of=/dev/null 2>/dev/null; do\nn=$((n+80))\necho \"{\\\"event\\\":\\\"keyword\\\",\\\"keyword\\\":\\\"hello\\\",\\\"fed_ms\\\":$n,\\\"lag_ms\\\":0}\"\ndone\n"
     ).unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (core, port) = spawn_fake_core().await;
@@ -305,7 +309,9 @@ async fn idle_kws_remains_eligible_without_aec_or_semantic_barge() {
     std::fs::create_dir_all(sidecar.join("model")).unwrap();
     std::fs::write(sidecar.join("model/tokens.txt"), "n 1\ni 2\n").unwrap();
     let launcher = sidecar.join("run.sh");
-    std::fs::write(&launcher, "#!/bin/sh\necho '{\"event\":\"ready\",\"load_ms\":1}'\ndd bs=2560 count=1 of=/dev/null 2>/dev/null\necho '{\"event\":\"keyword\",\"keyword\":\"hello\",\"fed_ms\":80,\"lag_ms\":0}'\nexec sleep 30\n").unwrap();
+    // Bounded (one dd read, then exec sleep 30) - the preamble is still
+    // applied for uniform coverage of every KWS fixture launcher.
+    std::fs::write(&launcher, kws_fixture_run_sh_preamble() + "echo '{\"event\":\"ready\",\"load_ms\":1}'\ndd bs=2560 count=1 of=/dev/null 2>/dev/null\necho '{\"event\":\"keyword\",\"keyword\":\"hello\",\"fed_ms\":80,\"lag_ms\":0}'\nexec sleep 30\n").unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (core, port) = spawn_fake_core().await;
     spawn_firmware(
