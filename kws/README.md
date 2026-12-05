@@ -26,6 +26,44 @@ WAKE-word positive therefore never stops or
 starts anything on its own; a false retreat-word positive costs one silence,
 never a semantics execution.
 
+## Parent watchdog (2026-12-05)
+
+`run.sh` forks a small POSIX-sh watcher right before it `exec`s `hm-kws` (the
+fork survives the exec: it is a separate process). It watches the gateway pid
+that spawned the launcher and kills the driver once that pid is gone. A
+healthy driver exits by itself via stdin EOF when the gateway dies; the
+watchdog exists for what does not self-terminate — launcher scripts that
+never read stdin (the test fixtures: six `/bin/sh .../kws/run.sh` orphans
+under pid 1, 2026-12-05) and drivers wedged so they no longer act on EOF
+(the 2026-11-14 muted-device `read()` class) — and for the SIGKILL / panic /
+abandonment cases where nobody signals the driver at all.
+
+- The watcher releases stdin/stdout/stderr, so it never holds the gateway's
+  event pipe open past the driver's death; the stdin/stdout feeding contract
+  is unchanged.
+- It exits by itself as soon as the driver is gone, so a deploy reload never
+  accumulates stray watchers. It also treats zombie parents (`kill -0` still
+  answers them) and recycled parent pids (process-name snapshot compare) as
+  dead, skipping those checks wherever the platform cannot answer (no
+  `/proc`, BusyBox `ps` rejects `-p`).
+- Knobs, all validated as whole numbers with the default substituted
+  otherwise (a bad or zero tick cannot hot-spin the watcher):
+  `HM_KWS_WATCHDOG_FIRST_TICK` (default 1s, the first re-check),
+  `HM_KWS_WATCHDOG_TICK` (default 5s, the steady-state poll) and
+  `HM_KWS_WATCHDOG_GRACE` (default 2s, the SIGTERM → SIGKILL escalation
+  window, polled at 1 s steps so the wait ends within ~1 s of the driver's
+  actual death).
+- INVARIANT: watchdog plumbing can never prevent driver start — if the
+  parent pid cannot be determined (unset/zero/non-numeric `PPID` and no
+  `/proc/$$/stat`), the watcher is skipped and the driver is `exec`'d
+  directly.
+
+The block between the `hm-kws parent watchdog: BEGIN/END` markers in
+`run.sh` is canonical: `deploy/lx06/kws-run.sh` mirrors it byte-for-byte
+(both checked by `tools/kws_watchdog_test.sh`) and the Rust contract-test
+fixtures extract it verbatim, so the fixture watchdog can never diverge
+from production.
+
 ## Build
 
 ```bash

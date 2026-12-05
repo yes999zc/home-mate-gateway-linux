@@ -27,6 +27,38 @@ and the keyword line are tracked here.
 committed here (one line: `n ǐ h ǎo g āo d á @你好高达`). Score/threshold/trailing-blanks live in
 `run.sh` (`0.25 / 3.0 / 0`, all env-overridable), so the keyword line carries no `:score #threshold` suffix.
 
+## Parent watchdog (2026-12-05)
+
+The shipped `run.sh` forks a small POSIX-sh watcher right before it `exec`s
+`hm-kws` (the fork survives the exec: it is a separate process). It watches
+the gateway pid that spawned the launcher and kills the driver once that pid
+is gone (SIGKILL, panic, abandonment). A healthy driver exits by itself via
+stdin EOF when the gateway dies; the watchdog covers what does not
+self-terminate — drivers wedged so they no longer act on EOF (the
+2026-11-14 muted-device `read()` class) and any launcher that never reads
+stdin.
+
+- Device behaviour: `init.sh` restarts the gateway, and the watcher now also
+  reaps the sidecar of a dead gateway — the restarted gateway re-fetches and
+  re-latches its state anyway.
+- The watcher releases stdin/stdout/stderr (it never holds the gateway's
+  event pipe open past the driver's death) and exits by itself as soon as
+  the driver is gone, so a deploy reload never accumulates stray watchers.
+  Zombie parents (`kill -0` still answers them) and recycled parent pids are
+  treated as dead; the checks degrade gracefully where the platform cannot
+  answer them (BusyBox `ps` rejects `-p`).
+- Knobs, validated as whole numbers with the default substituted otherwise:
+  `HM_KWS_WATCHDOG_FIRST_TICK` (default 1s), `HM_KWS_WATCHDOG_TICK`
+  (default 5s), `HM_KWS_WATCHDOG_GRACE` (default 2s, SIGTERM → SIGKILL
+  escalation, polled at 1 s steps).
+- INVARIANT: watchdog plumbing can never prevent driver start — if the
+  parent pid cannot be determined, the watcher is skipped and the driver is
+  `exec`'d directly.
+
+The block between the `hm-kws parent watchdog: BEGIN/END` markers in the
+canonical `kws/run.sh` is mirrored byte-for-byte by this bundle's launcher
+and the LX06 launcher (both checked by `tools/kws_watchdog_test.sh`).
+
 ## Install (Mac → device, HTTP pull path)
 
 The device pulls; the Mac serves. `busybox wget` is the transfer tool that

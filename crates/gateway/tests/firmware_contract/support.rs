@@ -416,6 +416,76 @@ pub(crate) fn state_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// POSIX-sh preamble for fake `run.sh` KWS launchers: the parent watchdog
+/// from the REAL launchers, verbatim (audit B5: one canonical snippet).
+///
+/// Why: the sidecar-cleanup atexit hook below only runs when the test binary
+/// exits NORMALLY. A test binary killed by a signal addressed to its own pid
+/// (CI timeout killing the direct child, a debugger or harness killing the
+/// test pid; note a terminal Ctrl-C signals the whole process group and
+/// takes the fixtures down with it) never runs it, and a looping fixture is
+/// then reparented to pid 1 for the rest of its natural lifetime - six
+/// `hm-fw-north-audit-retreat-order-*` orphans (ppid 1, all `/bin/sh ...
+/// /kws/run.sh`) were found and killed on the dev machine on 2026-12-05
+/// morning. The preamble therefore embeds the production watchdog block
+/// extracted from `kws/run.sh` between its `hm-kws parent watchdog:
+/// BEGIN/END` markers: it watches the ORIGINAL parent pid (the `$PPID` at
+/// spawn, i.e. the firmware process; reparenting never changes the captured
+/// number), handles zombie and recycled parents exactly like production
+/// (audit B1), and kills this script once the parent is gone, for every
+/// death mode including SIGKILL. The watcher self-terminates when the
+/// script itself is already gone (deploy reloads never accumulate stray
+/// watchers) and releases stdin/stdout/stderr so it never holds the
+/// gateway's pipes open past the script's own lifetime. Fixture timing
+/// defaults to the fast 1s/1s/1s (the production defaults are 5s/2s/1s); an
+/// explicitly set `HM_KWS_WATCHDOG_*` still wins. The canary panics if the
+/// production markers move, so the fixtures can never silently lose the
+/// watchdog. The returned text starts with the shebang; append the fixture
+/// body.
+pub(crate) fn kws_fixture_run_sh_preamble() -> String {
+    const BEGIN: &str = "# hm-kws parent watchdog: BEGIN";
+    const END: &str = "# hm-kws parent watchdog: END";
+    let run_sh = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kws/run.sh");
+    let raw = std::fs::read_to_string(&run_sh).unwrap_or_else(|e| {
+        panic!(
+            "fixture watchdog: cannot read the canonical block source {}: {e}",
+            run_sh.display()
+        )
+    });
+    let start = raw.find(BEGIN).unwrap_or_else(|| {
+        panic!(
+            "fixture watchdog: BEGIN marker missing in {} - the fake run.sh \
+             launchers would lose the watchdog (audit B5 canary)",
+            run_sh.display()
+        )
+    });
+    let line_end = start + BEGIN.len() + raw[start + BEGIN.len()..].find('\n').unwrap_or(0);
+    let body_start = line_end + 1;
+    let stop = raw[body_start..].find(END).unwrap_or_else(|| {
+        panic!(
+            "fixture watchdog: END marker missing in {} - the fake run.sh \
+             launchers would lose the watchdog (audit B5 canary)",
+            run_sh.display()
+        )
+    });
+    let block = raw[body_start..body_start + stop].trim_end_matches(['\n', ' ', '\t']);
+    // The block resolves the knobs from the environment with the production
+    // defaults (5s/2s/1s); fixtures want the fast lane by default, so preset
+    // 1s here while still letting an explicitly-set HM_KWS_WATCHDOG_* win.
+    let mut preamble = String::from(
+        "#!/bin/sh\n\
+         # Fixture watchdog (extracted from kws/run.sh, see the markers there)\n\
+         # with fast fixture-default timing; an explicit HM_KWS_WATCHDOG_* wins.\n\
+         HM_KWS_WATCHDOG_FIRST_TICK=\"${HM_KWS_WATCHDOG_FIRST_TICK:-1}\"\n\
+         HM_KWS_WATCHDOG_TICK=\"${HM_KWS_WATCHDOG_TICK:-1}\"\n\
+         HM_KWS_WATCHDOG_GRACE=\"${HM_KWS_WATCHDOG_GRACE:-1}\"\n\
+         export HM_KWS_WATCHDOG_FIRST_TICK HM_KWS_WATCHDOG_TICK HM_KWS_WATCHDOG_GRACE\n",
+    );
+    preamble.push_str(block);
+    preamble.push('\n');
+    preamble
+}
+
 // --- sidecar cleanup at process exit ------------------------------------------------
 //
 // `spawn_firmware` runs the firmware on a thread the tests never join, so the
