@@ -82,18 +82,18 @@
   - SSH 确认 `MemTotal >= 180,000 kB` 且 `/data` 剩余空间 `>= 6.0 MiB`（`df -h /data`）。
   - **电脑系统**：下方脚本为 POSIX Shell，macOS / Linux 直接执行；**Windows 用户请在 WSL 或 Git Bash 中执行**。
 - **零变砖方案 A**：原厂 `mtd4 / mtd5` SquashFS **0 字节改动**；随时执行 `ssh root@192.168.1.10 'rm -rf /data/hm /data/init.sh && reboot'` 恢复纯原厂小爱。
-- **打包与安装**：
+- **零编译一条命令直装（推荐：自动解析最新 Release 并校验下载主包与 KWS 包）**：
   ```bash
-  # 方式 1（本地打包）：构建 hm-bundle.tar.xz + hm-kws-lx06.tar.xz
-  ./tools/pack_lx06_bundle.sh
+  # 自动从最新 GitHub Release 下载并校验 hm-bundle.tar.xz、hm-kws-lx06.tar.xz、init.sh、unxz 与 SHA256SUMS.txt
+  # 无需本地编译 Rust，也无需手动起局域网 HTTP 服务器：
+  ./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10
 
-  # 另开一个终端窗口，在局域网启动静态 HTTP 服务托管 KWS 压缩包：
-  python3 -m http.server 18089 --directory build/lx06
+  # 国内网络可选附加加速前缀：
+  ./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10 --mirror-prefix https://ghfast.top/
 
-  # 回到原终端执行安装（把 192.168.1.50 换成你电脑的局域网 IP）：
-  ./deploy/lx06/install-lx06.sh \
-    --device-ip 192.168.1.10 \
-    --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz
+  # 如需离线 / 局域网自托管（或本地 `./tools/pack_lx06_bundle.sh` 自建后安装）：
+  # python3 -m http.server 18089 --directory build/lx06
+  # ./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10 --no-download --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz
   ```
 - **装完后验收与切换**：浏览器打开 `http://192.168.1.10:8930` 按 [主仓 3.9 节速查表](https://github.com/yes999zc/home-mate/blob/main/README.zh-CN.md#39-首次控制台配置llm--asr--tts--s2s-全双工与唤醒词速查) 配通 LLM / ASR / TTS，喊默认唤醒词 `你好小瑞` 即可对话；长按音箱顶部「播放/暂停」键 1.5 秒（`lx06-switch-watch`）即可在双唤醒（`homemate`）与原厂小爱独占模式（`xiaoai-pinned`）间自由切换。
 
@@ -170,9 +170,8 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 1. 严禁修改原厂 SquashFS 分区（mtd4 / mtd5），仅允许使用零变砖的方案 A（只写 /data/hm 与 /data/init.sh）。
 2. 第一步必须先 SSH 登录 root@192.168.1.10，执行 `free -m`、`grep ^MemTotal /proc/meminfo` 和 `df -h /data /tmp`，根据实测内存自动分流：
    - 若 MemTotal >= 180000 kB（256 MB 批次 -> 目标 2 本机独立双唤醒）：
-     a) 确认 /data 剩余 >= 6 MiB，执行 `./tools/pack_lx06_bundle.sh` 打包（或下载 Release 成品包），并在局域网 HTTP 托管 `build/lx06/hm-kws-lx06.tar.xz`。
-     b) 执行 `./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10 --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz` 安装。
-     c) 验证音箱上 `hm-core`、`hm-gateway`、`hm-kws` 均在线，`http://192.168.1.10:8930` 返回 200，且 `/api/v0/mode` 显示 LX06 灵敏度 `0.20 / 2.50`。
+     a) 确认 /data 剩余 >= 6 MiB，直接执行 `./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10`（自动解析最新 Release 并校验下载 `hm-bundle.tar.xz`、`hm-kws-lx06.tar.xz` 与 `SHA256SUMS.txt`；国内可加 `--mirror-prefix <镜像前缀>`，离线或局域网托管可传 `--kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz`）。
+     b) 验证音箱上 `hm-core`、`hm-gateway`、`hm-kws` 均在线，`http://192.168.1.10:8930` 返回 200，且 `/api/v0/mode` 显示 LX06 灵敏度 `0.20 / 2.50`。
    - 若 MemTotal < 180000 kB（128 MB 批次）：
      * 【优先·有 NAS -> 方案 3A 瘦网关模式】：
        a) 先在 NAS/服务器（192.168.1.50）部署 `yes999zc/home-mate` 标准全量版（FULL）Docker `hm-core`（切勿用 `--slim`，开启 `HM_GATEWAY_ALLOW_LAN=1` 并配对管理员令牌）。

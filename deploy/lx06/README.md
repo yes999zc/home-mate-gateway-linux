@@ -12,11 +12,15 @@ The stock microphone alias `noop` and speaker alias `plug:dmixer` on the tested 
 
 Build and pack with `./tools/pack_lx06_bundle.sh` (which runs `./tools/build_core.sh --slim`, `./tools/build_firmware_lx06.sh`, and enforces the `<= 6.0 MiB` `/data` UBIFS cap for `hm-bundle.tar.xz`). Pair the AArch64 `hm-gateway` with the `--slim` `hm-core`, compiled `web/` console assets, pinned `silero_vad.onnx`, and the separately hosted `hm-kws-lx06.tar.xz` archive (with `deploy/lx06/kws-run.sh` packed as `run.sh`). Store the KWS URL in `/data/hm/kws.url`, its lowercase SHA-256 in `/data/hm/kws.sha256`, and the main archive SHA-256 in `/data/hm/hm-bundle.sha256`. Preserve the board's static `/data/hm/unxz` decoder. Before packing, the script runs `kws/check.sh`: an `hm-kws` that does not match `kws/driver.c`, or that lacks an option `kws-run.sh` passes, stops the pack instead of shipping a restart loop.
 
-Install in one command:
+Install in one command (auto-downloads & verifies latest Release assets including `hm-kws-lx06.tar.xz` and `SHA256SUMS.txt`; pass `--mirror-prefix <URL>` if needed, or `--kws-url` / `--no-download` for manual/LAN offline hosting):
 
 ```sh
+./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10
+
+# Or override KWS URL for local/LAN offline hosting:
 ./deploy/lx06/install-lx06.sh \
   --device-ip 192.168.1.10 \
+  --no-download \
   --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz
 ```
 

@@ -5,9 +5,11 @@ Scans printable ASCII sequences (equivalent to `strings -a`) directly in Python 
 shell pipeline / SIGPIPE issues, and exits non-zero if any forbidden pattern is found.
 """
 import argparse
+import io
 import os
 import re
 import sys
+import tarfile
 
 PRINTABLE_RE = re.compile(rb"[\x20-\x7e]{4,}")
 
@@ -20,7 +22,7 @@ LITERAL_PATTERNS = (
 )
 
 PRIVATE_REPO_RE = re.compile(
-    r"home-mate-device-gateway-b(?![a-z0-9])|home[- ]mate-b(?![a-z0-9])",
+    r"home-mate-device-gateway-b(?![a-z0-9])|home[- ]mate[- ]b(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -69,6 +71,24 @@ def scan_file(path: str, extra_forbidden=None):
     return scan_bytes(data, extra_forbidden=extra_forbidden)
 
 
+def scan_tar_xz(path: str, extra_forbidden=None):
+    """Scan every regular file inside a .tar.xz archive for forbidden leaks."""
+    hits = []
+    with tarfile.open(path, "r:xz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            data = fh.read()
+            for kind, sample in scan_bytes(data, extra_forbidden=extra_forbidden):
+                hits.append((f"{member.name}:{kind}", sample))
+                if len(hits) >= 20:
+                    return hits
+    return hits
+
+
 def self_test() -> int:
     clean = b"\x00/src/crates/gateway/src/main.rs\x00/api/v0/config/services/home/test\x00/cargo/registry/foo\x00"
     assert scan_bytes(clean) == [], f"unexpected hits on clean sample: {scan_bytes(clean)}"
@@ -80,18 +100,32 @@ def self_test() -> int:
         b"http://192.168.5.10:8932",
         b"http://100.67.1.2:8932",
         b"yes999zc/home-mate-b",
+        b"projects/home mate b/src",
         b"yes999zc/home-mate-device-gateway-b",
     ]
     for sample in dirty_samples:
         hits = scan_bytes(sample)
         assert hits, f"missed leak sample: {sample!r}"
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        clean_arc = os.path.join(td, "clean.tar.xz")
+        dirty_arc = os.path.join(td, "dirty.tar.xz")
+        for arc_path, payload in ((clean_arc, clean), (dirty_arc, b"ok\x00/Users/dev/secret\x00")):
+            with tarfile.open(arc_path, "w:xz") as tf:
+                ti = tarfile.TarInfo("bin/sample")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        assert scan_tar_xz(clean_arc) == [], f"unexpected archive hits: {scan_tar_xz(clean_arc)}"
+        arc_hits = scan_tar_xz(dirty_arc)
+        assert arc_hits and arc_hits[0][0] == "bin/sample:macos_users_path", f"missed archive leak: {arc_hits}"
     print("PASS  check_binary_leaks self-test")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify zero local-path/private-IP/private-repo leaks in a binary")
-    ap.add_argument("binary", nargs="?", help="Path to binary artifact to inspect")
+    ap = argparse.ArgumentParser(description="Verify zero local-path/private-IP/private-repo leaks in a binary or .tar.xz")
+    ap.add_argument("binary", nargs="?", help="Path to binary or .tar.xz artifact to inspect")
+    ap.add_argument("--tar-xz", action="store_true", help="Decompress and scan every file member inside a .tar.xz archive")
     ap.add_argument("--self-test", action="store_true", help="Run built-in leak scanner self-test")
     ap.add_argument(
         "--workspace-root",
@@ -106,7 +140,7 @@ def main() -> int:
         ap.error("binary path is required unless --self-test is specified")
 
     if not os.path.isfile(args.binary):
-        print(f"ERROR: Binary file not found: {args.binary}", file=sys.stderr)
+        print(f"ERROR: Artifact file not found: {args.binary}", file=sys.stderr)
         return 2
 
     extra = []
@@ -117,7 +151,7 @@ def main() -> int:
             extra.append(base)
         extra.append(ws)
 
-    hits = scan_file(args.binary, extra_forbidden=extra)
+    hits = scan_tar_xz(args.binary, extra_forbidden=extra) if args.tar_xz else scan_file(args.binary, extra_forbidden=extra)
     if hits:
         print(
             f"FAIL  binary leak scan detected {len(hits)} hit(s) in {args.binary}:",
@@ -126,7 +160,8 @@ def main() -> int:
         for kind, sample in hits[:10]:
             print(f"  [{kind}] {sample[:160]}", file=sys.stderr)
         return 1
-    print(f"PASS  binary leak scan clean: {args.binary}")
+    label = "archive leak scan" if args.tar_xz else "binary leak scan"
+    print(f"PASS  {label} clean: {args.binary}")
     return 0
 
 

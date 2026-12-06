@@ -812,6 +812,433 @@ wait
             ],
         )
 
+    def _start_mock_release_server(self, release_dir: Path):
+        import functools
+        import http.server
+        import threading
+
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+        handler = functools.partial(QuietHandler, directory=str(release_dir))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, f"http://127.0.0.1:{port}"
+
+    def _make_fake_ssh_scp_bin(self, bin_dir: Path, log_file: Path, remote_root: Path):
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        remote_root.mkdir(parents=True, exist_ok=True)
+        (remote_root / "data" / "hm").mkdir(parents=True, exist_ok=True)
+        (remote_root / "tmp").mkdir(parents=True, exist_ok=True)
+
+        # Provide a deterministic df stub inside a private remote-tool bin so the
+        # real `sh -s` remote /tmp free-space check actually runs (catching POSIX
+        # quoting bugs like unescaped `sed -n "$p"`).
+        remote_bin = remote_root / "bin"
+        remote_bin.mkdir(parents=True, exist_ok=True)
+        df_stub = remote_bin / "df"
+        df_stub.write_text(
+            "#!/bin/sh\n"
+            "echo 'Filesystem           1K-blocks      Used Available Use% Mounted on'\n"
+            "echo 'tmpfs                   122880      8192    114688   7% /tmp'\n"
+        )
+        df_stub.chmod(0o755)
+
+        scp_stub = bin_dir / "scp"
+        scp_stub.write_text(
+            "#!/bin/sh\n"
+            f'printf "scp %s\\n" "$*" >> "{log_file}"\n'
+            "exit 0\n"
+        )
+        scp_stub.chmod(0o755)
+
+        ssh_stub = bin_dir / "ssh"
+        ssh_stub.write_text(
+            "#!/bin/sh\n"
+            'target="$1"; shift\n'
+            f'printf "ssh %s :: %s\\n" "$target" "$*" >> "{log_file}"\n'
+            'case "$*" in\n'
+            '  *"cat > /data/hm/kws.url"*) cat > "' + str(remote_root / "kws.url") + '" ;;\n'
+            '  "sh -s")\n'
+            f'    PATH="{remote_bin}:$PATH" sh -s\n'
+            '    exit $?\n'
+            '    ;;\n'
+            '  *"KWS_DIGEST="*) cat > "' + str(remote_root / "prewarm-script.sh") + '" ;;\n'
+            '  *"curl -fsSI"*) exit 0 ;;\n'
+            'esac\n'
+            "exit 0\n"
+        )
+        ssh_stub.chmod(0o755)
+
+    def _populate_mock_release(self, release_dir: Path):
+        import hashlib
+
+        release_dir.mkdir(parents=True, exist_ok=True)
+        files = {
+            "hm-bundle.tar.xz": b"mock-main-bundle-payload",
+            "hm-kws-lx06.tar.xz": b"mock-kws-archive-payload",
+            "hm-lx06-thin.tar.xz": b"mock-thin-bundle-payload",
+            "init.sh": b"#!/bin/sh\necho mock-init\n",
+            "unxz": b"#!/bin/sh\necho mock-unxz\n",
+        }
+        for name, data in files.items():
+            (release_dir / name).write_bytes(data)
+        (release_dir / "hm-bundle.sha256").write_text(
+            hashlib.sha256(files["hm-bundle.tar.xz"]).hexdigest() + "\n"
+        )
+        (release_dir / "kws.sha256").write_text(
+            hashlib.sha256(files["hm-kws-lx06.tar.xz"]).hexdigest() + "\n"
+        )
+        (release_dir / "hm-lx06-thin.sha256").write_text(
+            hashlib.sha256(files["hm-lx06-thin.tar.xz"]).hexdigest() + "\n"
+        )
+        sums_lines = []
+        for name in [
+            "hm-bundle.tar.xz",
+            "hm-bundle.sha256",
+            "hm-kws-lx06.tar.xz",
+            "kws.sha256",
+            "hm-lx06-thin.tar.xz",
+            "hm-lx06-thin.sha256",
+            "init.sh",
+            "unxz",
+        ]:
+            digest = hashlib.sha256((release_dir / name).read_bytes()).hexdigest()
+            sums_lines.append(f"{digest}  {name}\n")
+        (release_dir / "SHA256SUMS.txt").write_text("".join(sums_lines))
+
+    def test_install_lx06_auto_downloads_verifies_and_defaults_kws_url(self):
+        installer = SUPERVISOR.parent / "install-lx06.sh"
+        release_dir = self.root / "release"
+        bundle_dir = self.root / "dl-bundle"
+        fake_bin = self.root / "fake-bin"
+        log_file = self.root / "ssh-scp.log"
+        remote_root = self.root / "remote"
+        self._populate_mock_release(release_dir)
+        self._make_fake_ssh_scp_bin(fake_bin, log_file, remote_root)
+
+        server, base_url = self._start_mock_release_server(release_dir)
+        try:
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["HM_LX06_RELEASE_BASE_URL"] = base_url
+            res = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(bundle_dir),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(
+                (remote_root / "kws.url").read_text().strip(),
+                f"{base_url}/hm-kws-lx06.tar.xz",
+            )
+            log_text = log_file.read_text()
+            self.assertIn("hm-kws-lx06.tar.xz", log_text)
+            self.assertIn("/data/hm/unxz.tmp", log_text)
+            self.assertTrue((remote_root / "prewarm-script.sh").is_file(),
+                            "prewarm_remote_kws must pass /tmp space check and invoke unpack")
+            self.assertIn("trap 'rm -rf \"$archive\" \"$stage\"' EXIT",
+                          (remote_root / "prewarm-script.sh").read_text())
+            self.assertTrue((bundle_dir / "SHA256SUMS.txt").is_file())
+            self.assertTrue((bundle_dir / "hm-kws-lx06.tar.xz").is_file())
+
+            # Stale cache refresh: corrupt cached hm-bundle.tar.xz + kws.sha256,
+            # re-run online default mode -> installer MUST refresh both from Release!
+            (bundle_dir / "hm-bundle.tar.xz").write_bytes(b"stale-v030-bundle")
+            (bundle_dir / "kws.sha256").write_text("0" * 64 + "\n")
+            res_refresh = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(bundle_dir),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(res_refresh.returncode, 0, res_refresh.stderr + res_refresh.stdout)
+            self.assertEqual(
+                (bundle_dir / "hm-bundle.tar.xz").read_bytes(),
+                (release_dir / "hm-bundle.tar.xz").read_bytes(),
+            )
+            self.assertEqual(
+                (bundle_dir / "kws.sha256").read_text(),
+                (release_dir / "kws.sha256").read_text(),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_install_lx06_rejects_tampered_release_checksum(self):
+        installer = SUPERVISOR.parent / "install-lx06.sh"
+        release_dir = self.root / "release-bad"
+        bundle_dir = self.root / "dl-bad"
+        fake_bin = self.root / "fake-bin-bad"
+        log_file = self.root / "ssh-scp-bad.log"
+        remote_root = self.root / "remote-bad"
+        self._populate_mock_release(release_dir)
+        # Tamper with KWS tarball without updating SHA256SUMS.txt
+        (release_dir / "hm-kws-lx06.tar.xz").write_bytes(b"tampered-kws-bytes")
+        self._make_fake_ssh_scp_bin(fake_bin, log_file, remote_root)
+
+        server, base_url = self._start_mock_release_server(release_dir)
+        try:
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["HM_LX06_RELEASE_BASE_URL"] = base_url
+            res = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(bundle_dir),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SHA-256 mismatch", res.stderr)
+            self.assertFalse(log_file.exists(), "must abort before any ssh/scp call")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_install_lx06_preserves_kws_url_override_mirror_thin_and_offline_guards(self):
+        installer = SUPERVISOR.parent / "install-lx06.sh"
+        release_dir = self.root / "release-opt"
+        fake_bin = self.root / "fake-bin-opt"
+        log_file = self.root / "ssh-scp-opt.log"
+        remote_root = self.root / "remote-opt"
+        self._populate_mock_release(release_dir)
+        self._make_fake_ssh_scp_bin(fake_bin, log_file, remote_root)
+
+        # Offline without --kws-url fails cleanly
+        offline = subprocess.run(
+            ["sh", str(installer), "--device-ip", "192.0.2.42", "--no-download"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(offline.returncode, 2)
+        self.assertIn("--no-download", offline.stderr)
+
+        # --thin rejects --kws-url
+        thin_kws = subprocess.run(
+            ["sh", str(installer), "--thin", "--device-ip", "192.0.2.42", "--kws-url", "http://192.0.2.1/kws.tar.xz"],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(thin_kws.returncode, 2)
+        self.assertIn("--thin", thin_kws.stderr)
+
+        # Custom --kws-url override works offline EVEN when local unxz is absent
+        # (ensure_remote_unxz falls back to speaker /data/hm/unxz or PATH).
+        no_unxz_dir = self.root / "release-no-unxz"
+        self._populate_mock_release(no_unxz_dir)
+        (no_unxz_dir / "unxz").unlink()
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        override_url = "http://192.0.2.50:18089/hm-kws-lx06.tar.xz"
+        res_override = subprocess.run(
+            [
+                "sh",
+                str(installer),
+                "--device-ip",
+                "192.0.2.42",
+                "--bundle-dir",
+                str(no_unxz_dir),
+                "--no-download",
+                "--no-prewarm-kws",
+                "--kws-url",
+                override_url,
+            ],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertEqual(res_override.returncode, 0, res_override.stderr)
+        self.assertEqual((remote_root / "kws.url").read_text().strip(), override_url)
+
+        # --thin, --standalone-asr auto-download, and --mirror-prefix rewriting
+        thin_dir = self.root / "dl-thin"
+        standalone_dir = self.root / "dl-standalone"
+        mirror_dir = self.root / "dl-mirror"
+        # Create a mock mirror root that serves release files under /mirror/https://example.test/rel/
+        mirror_root = self.root / "mirror-root"
+        mirror_target = mirror_root / "mirror" / "https:" / "example.test" / "rel"
+        self._populate_mock_release(mirror_target)
+
+        server, base_url = self._start_mock_release_server(release_dir)
+        mirror_server, mirror_base = self._start_mock_release_server(mirror_root)
+        try:
+            env["HM_LX06_RELEASE_BASE_URL"] = base_url
+            res_thin = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--thin",
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--core-addr",
+                    "192.0.2.50:8932",
+                    "--bundle-dir",
+                    str(thin_dir),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(res_thin.returncode, 0, res_thin.stderr)
+            self.assertTrue((thin_dir / "hm-lx06-thin.tar.xz").is_file())
+            self.assertFalse((thin_dir / "hm-kws-lx06.tar.xz").exists())
+
+            res_standalone = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--standalone-asr",
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(standalone_dir),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(res_standalone.returncode, 0, res_standalone.stderr)
+            self.assertTrue((standalone_dir / "hm-bundle.tar.xz").is_file())
+            self.assertFalse((standalone_dir / "hm-kws-lx06.tar.xz").exists())
+
+            # --mirror-prefix prefixes both downloads and written kws.url
+            env_mirror = dict(env)
+            env_mirror["HM_LX06_RELEASE_BASE_URL"] = "https://example.test/rel"
+            res_mirror = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(mirror_dir),
+                    "--mirror-prefix",
+                    f"{mirror_base}/mirror/",
+                ],
+                text=True,
+                capture_output=True,
+                env=env_mirror,
+                timeout=20,
+            )
+            self.assertEqual(res_mirror.returncode, 0, res_mirror.stderr + res_mirror.stdout)
+            self.assertEqual(
+                (remote_root / "kws.url").read_text().strip(),
+                f"{mirror_base}/mirror/https://example.test/rel/hm-kws-lx06.tar.xz",
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            mirror_server.shutdown()
+            mirror_server.server_close()
+
+    def test_pack_lx06_kws_only_enforces_allowlist_notices_and_leak_gate(self):
+        import hashlib
+
+        repo_root = SUPERVISOR.parent.parent.parent
+        pack_script = repo_root / "tools" / "pack_lx06_bundle.sh"
+        kws_base = self.root / "kws-base"
+        (kws_base / "model").mkdir(parents=True)
+        for name in [
+            "ld-linux-aarch64.so.1",
+            "libc.so.6",
+            "libdl.so.2",
+            "libgcc_s.so.1",
+            "libm.so.6",
+            "libonnxruntime.so",
+            "libpthread.so.0",
+            "librt.so.1",
+            "libsherpa-onnx-c-api.so",
+            "libstdc++.so.6",
+            # Forbidden extras that must NOT leak into hm-kws-lx06.tar.xz
+            "kw.txt",
+            "libsherpa-onnx-cxx-api.so",
+        ]:
+            (kws_base / name).write_bytes(f"synthetic-{name}".encode())
+        for m in [
+            "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
+            "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+            "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+            "tokens.txt",
+            "silero_vad.onnx",  # duplicate, must be excluded
+        ]:
+            (kws_base / "model" / m).write_bytes(f"synthetic-model-{m}".encode())
+
+        out_dir = self.root / "packed-kws"
+        env = dict(os.environ)
+        env["KWS_BASE_DIR"] = str(kws_base)
+        env["OUT_DIR"] = str(out_dir)
+        res = subprocess.run(
+            ["bash", str(pack_script), "--kws-only", "--skip-build"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        arc = out_dir / "hm-kws-lx06.tar.xz"
+        self.assertTrue(arc.is_file())
+        with tarfile.open(arc, "r:xz") as tf:
+            names = sorted(m.name for m in tf.getmembers() if m.isfile())
+        self.assertIn("THIRD_PARTY_NOTICES.md", names)
+        self.assertIn("hm-kws", names)
+        self.assertIn("run.sh", names)
+        self.assertNotIn("kw.txt", names)
+        self.assertNotIn("libsherpa-onnx-cxx-api.so", names)
+        self.assertNotIn("model/silero_vad.onnx", names)
+
+        expected_sha = hashlib.sha256(arc.read_bytes()).hexdigest()
+        self.assertEqual((out_dir / "kws.sha256").read_text().strip(), expected_sha)
+        sums_text = (out_dir / "SHA256SUMS.txt").read_text()
+        self.assertIn(f"{expected_sha}  hm-kws-lx06.tar.xz", sums_text)
+
+        # Leak gate must reject a polluted shared library inside KWS_BASE_DIR
+        (kws_base / "libonnxruntime.so").write_bytes(b"elf\x00/Users/alice/private/build\x00")
+        bad_out = self.root / "packed-kws-dirty"
+        env["OUT_DIR"] = str(bad_out)
+        bad = subprocess.run(
+            ["bash", str(pack_script), "--kws-only", "--skip-build"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("binary leak scan detected", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

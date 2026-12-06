@@ -436,7 +436,7 @@ fetch_kws_if_needed() {
     rm -rf "$stage"
     mkdir -p "$stage" || return 1
     archive="$KWS_DIR.download"
-    if curl -fsSL --connect-timeout 5 --max-time 60 -o "$archive" "$url" &&
+    if curl -fsSL --connect-timeout 5 --max-time 120 -o "$archive" "$url" &&
         [ "$(sha256sum "$archive" | cut -d ' ' -f 1)" = "$digest" ] &&
         ( "$HM_FLASH_DIR/unxz" < "$archive" && touch "$stage/.unpacked" ) |
         tar -xf - -C "$stage" &&

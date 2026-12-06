@@ -89,18 +89,18 @@ Before deploying to a Xiaomi AI Speaker Pro (`LX06`), always run `free -m` or `g
   - Verify `MemTotal >= 180,000 kB` and `>= 6.0 MiB` free on `/data` (`df -h /data`) over SSH.
   - **Host OS**: `install-lx06.sh` is a POSIX shell script — run natively on macOS/Linux, or inside **WSL / Git Bash on Windows**.
 - **Non-Invasive Storage Scheme A**: Stock `mtd4` / `mtd5` SquashFS partitions are **never touched** (zero brick risk; uninstall anytime with `rm -rf /data/hm /data/init.sh && reboot`).
-- **Build & Install**:
+- **Zero-Compile 1-Command Install (Recommended — Auto-Downloads & Verifies Prebuilt Release + KWS)**:
   ```bash
-  # 1. Build slim hm-core + LX06 hm-gateway + pack <= 6.0 MiB Scheme A bundle
-  ./tools/pack_lx06_bundle.sh
+  # Downloads & verifies hm-bundle.tar.xz, hm-kws-lx06.tar.xz, init.sh, unxz & SHA256SUMS.txt
+  # from the latest GitHub Release automatically (no Rust build or manual HTTP server needed):
+  ./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10
 
-  # 2. In a second terminal, start a temporary LAN HTTP server for build/lx06/hm-kws-lx06.tar.xz:
-  python3 -m http.server 18089 --directory build/lx06
+  # Optional: add a GitHub download mirror prefix in mainland China:
+  ./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10 --mirror-prefix https://ghfast.top/
 
-  # 3. Back in the first terminal, install (replace 192.168.1.50 with your PC's LAN IP):
-  ./deploy/lx06/install-lx06.sh \
-    --device-ip 192.168.1.10 \
-    --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz
+  # Optional offline / LAN override (or after local `./tools/pack_lx06_bundle.sh` build):
+  # python3 -m http.server 18089 --directory build/lx06
+  # ./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10 --no-download --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz
   ```
 - **Post-Install Setup & Mode Switching**: Open `http://192.168.1.10:8930` and configure LLM / ASR / TTS following [Core README Section 3.9](https://github.com/yes999zc/home-mate/blob/main/README.md#39-first-time-console-setup-llm-asr-tts-s2s-full-duplex--wake-word). Long-press the Play/Pause button for 1.5 s (`lx06-switch-watch`) to toggle between dual-wake (`homemate`) and pinned stock XiaoAi (`xiaoai-pinned`).
 
@@ -177,9 +177,8 @@ Follow these strict safety and architecture rules:
 1. NEVER modify stock SquashFS partitions (mtd4 / mtd5). Use only non-invasive Storage Scheme A under /data/hm and /data/init.sh.
 2. First SSH into root@192.168.1.10 and inspect `free -m`, `grep ^MemTotal /proc/meminfo`, and `df -h /data /tmp`:
    - If MemTotal >= 180000 kB (256 MB batch -> Target 2 On-Speaker Dual-Wake):
-     a) Confirm /data has >= 6 MiB free, pack with `./tools/pack_lx06_bundle.sh` (or download release artifacts), and serve `build/lx06/hm-kws-lx06.tar.xz` on 192.168.1.50:18089.
-     b) Install using `./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10 --kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz`.
-     c) Verify `hm-core`, `hm-gateway`, and `hm-kws` are running, `http://192.168.1.10:8930` loads HTTP 200, and `/api/v0/mode` shows LX06 KWS `0.20 / 2.50`.
+     a) Confirm /data has >= 6 MiB free, then run `./deploy/lx06/install-lx06.sh --device-ip 192.168.1.10` (auto-downloads & verifies prebuilt `hm-bundle.tar.xz` + `hm-kws-lx06.tar.xz` + `SHA256SUMS.txt` from the latest Release; add `--mirror-prefix <URL>` if needed, or pass `--kws-url http://192.168.1.50:18089/hm-kws-lx06.tar.xz` for offline LAN hosting).
+     b) Verify `hm-core`, `hm-gateway`, and `hm-kws` are running, `http://192.168.1.10:8930` loads HTTP 200, and `/api/v0/mode` shows LX06 KWS `0.20 / 2.50`.
    - If MemTotal < 180000 kB (128 MB batch):
      * [Preferred w/ NAS -> Option 3A Thin Gateway]:
        a) Deploy standard FULL Docker `hm-core` from `https://github.com/yes999zc/home-mate` on 192.168.1.50 (`docker compose up -d`, `HM_GATEWAY_ALLOW_LAN=1`, paired admin token). NEVER use `--slim` on the NAS!
