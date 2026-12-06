@@ -1166,9 +1166,36 @@ wait
 
     def test_pack_lx06_kws_only_enforces_allowlist_notices_and_leak_gate(self):
         import hashlib
+        import json
+        import re
 
         repo_root = SUPERVISOR.parent.parent.parent
         pack_script = repo_root / "tools" / "pack_lx06_bundle.sh"
+        kws_run = repo_root / "deploy" / "lx06" / "kws-run.sh"
+        driver_src = repo_root / "kws" / "driver.c"
+
+        # Synthesize a self-contained hm-kws fixture + provenance so CI runners
+        # without a gitignored kws/hm-kws binary exercise the full check.sh gate.
+        fake_kws_dir = self.root / "fake-kws"
+        fake_kws_dir.mkdir(parents=True)
+        fake_kws_bin = fake_kws_dir / "hm-kws"
+        launcher_opts = sorted(
+            set(re.findall(r"(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]+)", kws_run.read_text(encoding="utf-8")))
+        )
+        fake_kws_bytes = b"\x7fELF" + b"\x00".join(opt.encode("ascii") for opt in launcher_opts) + b"\x00"
+        fake_kws_bin.write_bytes(fake_kws_bytes)
+        fake_kws_bin.chmod(0o755)
+        (fake_kws_dir / "hm-kws.build.json").write_text(
+            json.dumps(
+                {
+                    "binary_sha256": hashlib.sha256(fake_kws_bytes).hexdigest(),
+                    "driver_sha256": hashlib.sha256(driver_src.read_bytes()).hexdigest(),
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
         kws_base = self.root / "kws-base"
         (kws_base / "model").mkdir(parents=True)
         for name in [
@@ -1198,6 +1225,7 @@ wait
 
         out_dir = self.root / "packed-kws"
         env = dict(os.environ)
+        env["KWS_BIN"] = str(fake_kws_bin)
         env["KWS_BASE_DIR"] = str(kws_base)
         env["OUT_DIR"] = str(out_dir)
         res = subprocess.run(

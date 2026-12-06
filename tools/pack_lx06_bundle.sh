@@ -91,7 +91,7 @@ PY
 }
 
 pack_kws_bundle() {
-    local kws_bin="$HERE/kws/hm-kws"
+    local kws_bin="${KWS_BIN:-$HERE/kws/hm-kws}"
     local kws_run="$HERE/deploy/lx06/kws-run.sh"
     local notices="$HERE/THIRD_PARTY_NOTICES.md"
     local kws_base_dir="${KWS_BASE_DIR:-$HOME/.home-mate/kws-build/bundle}"
