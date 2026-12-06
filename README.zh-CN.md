@@ -74,7 +74,7 @@
 - **前提条件（从原厂到 `emOS`）**：
   1. 先用 **[`yes999zc/firebreak`](https://github.com/yes999zc/firebreak)**（`uvx firebreak@latest`，基于 `amonet`）通过 Micro-USB 解锁 Bootrom 并备份原厂 `p10`（解锁前切勿在 Alexa App 里联网升级）。
   2. 克隆上游 **[`wilbowes/EchoMuse`](https://github.com/wilbowes/EchoMuse)**，按其 **[`emos/`](https://github.com/wilbowes/EchoMuse/tree/main/emos)** 目录向导（`emos-v0.10+`）用本机内核/DTB 刷入 **`emOS`** 轻量 Linux 音频底座（后续如需返回 TWRP，执行 `/init recovery` 即可），并在 USB 串口执行 `em-wifi` 连上家庭 Wi-Fi（确认返回 `ID=emos`）。
-- **构建与部署**：`./tools/build_firmware.sh`（使用 `rust-lld` + Rust musl `mallocng` 链接，并强制过 `elf_assert.py` 与 16 MiB 体积门禁），随后按 **[`yes999zc/home-mate` 轨道 B](https://github.com/yes999zc/home-mate/blob/main/README.zh-CN.md#%E8%BD%A8%E9%81%93-b%E4%BA%9A%E9%A9%AC%E9%80%8A-echo-dot-2-rs03qr--aeobc--%E4%BB%8E%E5%8E%9F%E5%8E%82%E5%88%B0%E5%BC%80%E5%8F%A3%E5%AF%B9%E8%AF%9D%E5%AE%8C%E6%95%B4%E6%8C%87%E5%8D%97)** 完成自签名打包、`build_bootstrap.py` 制种与 `./tools/hm-provision.sh` 一键串口刷入。
+- **构建与部署**：`./tools/build_firmware.sh`（使用 `rust-lld` + Rust musl `mallocng` 链接，并强制过 `elf_assert.py` 与 16 MiB 体积门禁），随后按 **[`yes999zc/home-mate` 轨道 B](https://github.com/yes999zc/home-mate/blob/main/README.zh-CN.md#34-amazon-echo-dot-2%E7%AC%AC%E4%BA%8C%E4%BB%A3)** 完成自签名打包、`build_bootstrap.py` 制种与 `./tools/hm-provision.sh` 一键串口刷入。
 
 ### 目标 2：小米小爱音箱 Pro `LX06` 256 MB (`lx06-256m`)
 - **前提条件**：已通过 [idootop/open-xiaoai](https://github.com/idootop/open-xiaoai) 开启 Root SSH，`MemTotal >= 180,000 kB`，且 `/data` 剩余空间 `>= 6.0 MiB`（`df -h /data`）。

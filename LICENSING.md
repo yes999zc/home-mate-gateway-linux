@@ -2,7 +2,7 @@
 
 Home Mate Linux Device Gateway (`yes999zc/home-mate-gateway-linux`)  
 Copyright (C) 2026 Bakey Zhang (@yes999zc)  
-Official Website: https://mymate.homes
+Official Website: https://harness.fan
 
 ## 1. Open-Source License (`AGPL-3.0-only`)
 
@@ -17,7 +17,7 @@ The Home Mate Northbound v2 Device Gateway wire protocol definitions in `crates/
 For commercial hardware pre-installation, OEM distribution, or proprietary closed-source derivatives without AGPL-3.0 source-disclosure obligations, please contact the copyright holder:
 
 - Email: `zhangcong1985@gmail.com` / `yes999zc@163.com`
-- Website: https://mymate.homes
+- Website: https://harness.fan
 
 ## 4. Third-Party Components
 

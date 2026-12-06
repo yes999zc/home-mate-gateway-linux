@@ -80,7 +80,7 @@ Before deploying to a Xiaomi AI Speaker Pro (`LX06`), always run `free -m` or `g
   ```bash
   ./tools/build_firmware.sh
   ```
-  Produces a static `armv7-unknown-linux-musleabihf` binary linked with `rust-lld` + Rust's musl `mallocng`, verified by `tools/elf_assert.py` and the 16 MiB OTA `tools/size_gate.py`. Then follow **[`yes999zc/home-mate` Track B](https://github.com/yes999zc/home-mate#track-b-amazon-echo-dot-2-rs03qr--aeobc--from-stock-to-talking)** to self-sign `home-mate-release.tar`, generate the bootstrap seed (`build_bootstrap.py`), and provision via `./tools/hm-provision.sh`.
+  Produces a static `armv7-unknown-linux-musleabihf` binary linked with `rust-lld` + Rust's musl `mallocng`, verified by `tools/elf_assert.py` and the 16 MiB OTA `tools/size_gate.py`. Then follow **[`yes999zc/home-mate` Track B](https://github.com/yes999zc/home-mate#34-amazon-echo-dot-2-2nd-gen)** to self-sign `home-mate-release.tar`, generate the bootstrap seed (`build_bootstrap.py`), and provision via `./tools/hm-provision.sh`.
 
 ### Target 2: Xiaomi AI Speaker Pro `LX06` — 256 MB RAM (`lx06-256m`)
 

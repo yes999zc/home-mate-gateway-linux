@@ -1,6 +1,6 @@
 # Contributing to Home Mate · 小瑞
 
-Thank you for your interest in contributing to **Home Mate · 小瑞** (https://mymate.homes).
+Thank you for your interest in contributing to **Home Mate · 小瑞** (https://harness.fan).
 
 ## Repository Matrix
 
@@ -27,4 +27,4 @@ By submitting a Pull Request or patch to any Home Mate repository, you agree tha
 ## Contact
 
 - **Email**: `zhangcong1985@gmail.com` / `yes999zc@163.com`
-- **Website**: [https://mymate.homes](https://mymate.homes)
+- **Website**: [https://harness.fan](https://harness.fan)
