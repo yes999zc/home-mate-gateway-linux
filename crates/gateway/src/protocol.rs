@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR Apache-2.0
 //! Device protocol v0 frames (see the core repo's docs/contracts-v0.md —
 //! the authoritative schema source) plus the newline-delimited JSON codec.
 //!

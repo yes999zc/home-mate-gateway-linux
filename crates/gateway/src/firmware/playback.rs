@@ -726,7 +726,7 @@ pub(super) fn playback_thread(
             // D-stage OOM forensics: `live` (allocated - freed) is the
             // program's own retained bytes; rss is what the kernel gave us.
             // They diverge exactly by the allocator's retention, which is the
-            // measured cause of the hourly OOM (see internal note d-stage-close).
+            // measured cause of the hourly OOM (see docs/d/d-stage-close).
             let (al, fr, live) = crate::alloc_live();
             let rss = rss_kb();
             fwlog!(

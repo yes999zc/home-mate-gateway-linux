@@ -28,7 +28,7 @@ chunks_per_sec stayed >= 12, and no reset was observed in the core's view
 (device generation bumps are recorded, not hidden).
 
 Usage:
-  d_soak_3h.py --minutes 180 --out internal note evidence/d-soak-3h-20261110.jsonl
+  d_soak_3h.py --minutes 180 --out docs/d/evidence/d-soak-3h-20261110.jsonl
 """
 import argparse
 import json

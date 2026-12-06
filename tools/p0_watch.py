@@ -17,7 +17,7 @@ reconnect wait, not a reset, so a flaky USB re-enumeration cannot invent one.
 Usage: p0_watch.py <out.tsv> [duration_min=60] [interval_s=20] [port]
 Output columns: mac_time  uptime_s  trap_age_s  trap_no  spi_age_s  oops_age_s  slot  event
 
-The 2026-11-09 investigation: internal note p0-watchdog-resets-20261109.md.
+The 2026-11-09 investigation: docs/d/p0-watchdog-resets-20261109.md.
 
 The device-side probe lives in tools/p0_probe.sh; push it once with
 `serial_push.py tools/p0_probe.sh /data/p0/probe.sh`.

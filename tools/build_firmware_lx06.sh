@@ -21,8 +21,28 @@ fi
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$LINKER"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
 
-RUSTFLAGS="${RUSTFLAGS:-} -C strip=symbols"
-export RUSTFLAGS
+SEP=$(printf '\037')
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+ENCODED_FLAGS="${CARGO_ENCODED_RUSTFLAGS:-}"
+if [ -n "${RUSTFLAGS:-}" ]; then
+    set -f
+    for flag in $RUSTFLAGS; do
+        ENCODED_FLAGS="${ENCODED_FLAGS:+${ENCODED_FLAGS}${SEP}}${flag}"
+    done
+    set +f
+fi
+unset RUSTFLAGS
+for flag in \
+    "-C" "strip=symbols" \
+    "--remap-path-prefix=${HERE}=/src" \
+    "--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/cargo/registry" \
+    "--remap-path-prefix=${CARGO_HOME_DIR}/git/checkouts=/cargo/git" \
+    "--remap-path-prefix=${SYSROOT}/lib/rustlib/src/rust=/rustc"
+do
+    ENCODED_FLAGS="${ENCODED_FLAGS:+${ENCODED_FLAGS}${SEP}}${flag}"
+done
+CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS"
+export CARGO_ENCODED_RUSTFLAGS
 CARGO_PROFILE_RELEASE_LTO=fat
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s
@@ -77,4 +97,5 @@ print("PASS  elf64-aarch64-static + rust-lld-final-link")
 PY
 
 python3 -I "$HERE/tools/size_gate.py" "$BIN"
+python3 -I "$HERE/tools/check_binary_leaks.py" "$BIN" --workspace-root "$HERE"
 echo "build_firmware_lx06: $BIN"

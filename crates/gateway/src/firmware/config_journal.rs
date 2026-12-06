@@ -643,6 +643,33 @@ struct KwsInput {
     score: Option<f32>,
 }
 
+/// Canonical closed `[min, max]` bounds shared between `ConfigState.bounds`
+/// and the block validators so advertised endpoints are always accepted.
+pub const KWS_THRESHOLD_BOUNDS: (f32, f32) = (0.01, 1.0);
+pub const KWS_SCORE_BOUNDS: (f32, f32) = (0.1, 20.0);
+pub const MEDIA_DUCK_DB_BOUNDS: (f32, f32) = (-60.0, -0.1);
+
+pub fn config_state_bounds(kws_enabled: bool) -> serde_json::Value {
+    let mut bounds = serde_json::json!({
+        "audio_eq": { "max_bands": 10, "freq_hz": [20.0, 16000.0], "gain_db": [-18.0, 18.0], "q": [0.3, 8.0] },
+        "led": { "minute": [0, 1439], "brightness_pct": [0, 100], "rotation": [0, 11], "tz_offset_minutes": [-720, 840] },
+        "acoustics": {
+            "volume_cap": [0.0, 1.0],
+            "mix_gain": [0.05, 2.0],
+            "onset_threshold_dbfs": [-120.0, 0.0],
+            "mic_gain_offset_db": [-24.0, 24.0],
+            "media_duck_db": [-60.0, -0.1]
+        },
+    });
+    if kws_enabled {
+        bounds["kws"] = serde_json::json!({
+            "threshold": [0.01, 1.0],
+            "score": [0.1, 20.0],
+        });
+    }
+    bounds
+}
+
 pub fn validate_kws(
     values: &serde_json::Value,
     kws_dir: &Path,
@@ -653,13 +680,19 @@ pub fn validate_kws(
     };
     let mut errors = Vec::new();
     if let Some(t) = input.threshold {
-        if !t.is_finite() || t <= 0.0 || t > 1.0 {
-            errors.push(format!("threshold {t} out of range (0.0, 1.0]"));
+        if !t.is_finite() || !(KWS_THRESHOLD_BOUNDS.0..=KWS_THRESHOLD_BOUNDS.1).contains(&t) {
+            errors.push(format!(
+                "threshold {t} out of range {}..={}",
+                KWS_THRESHOLD_BOUNDS.0, KWS_THRESHOLD_BOUNDS.1
+            ));
         }
     }
     if let Some(s) = input.score {
-        if !s.is_finite() || s <= 0.0 || s > 20.0 {
-            errors.push(format!("score {s} out of range (0.0, 20.0]"));
+        if !s.is_finite() || !(KWS_SCORE_BOUNDS.0..=KWS_SCORE_BOUNDS.1).contains(&s) {
+            errors.push(format!(
+                "score {s} out of range {}..={}",
+                KWS_SCORE_BOUNDS.0, KWS_SCORE_BOUNDS.1
+            ));
         }
     }
     if let Err(e) = super::keywords::validate_keywords_only(kws_dir, &input.keywords) {
@@ -779,9 +812,10 @@ pub fn validate_acoustics(values: &serde_json::Value) -> Result<ValidatedAcousti
     }
     if let Some(db) = input.media_duck_db {
         // Strictly below 0 dB: 0 ducks nothing, above 0 would BOOST media.
-        if !db.is_finite() || !(-60.0..0.0).contains(&db) {
+        if !db.is_finite() || !(MEDIA_DUCK_DB_BOUNDS.0..=MEDIA_DUCK_DB_BOUNDS.1).contains(&db) {
             errors.push(format!(
-                "media_duck_db {db} out of range -60.0..0.0 exclusive"
+                "media_duck_db {db} out of range {}..={}",
+                MEDIA_DUCK_DB_BOUNDS.0, MEDIA_DUCK_DB_BOUNDS.1
             ));
         }
     }
@@ -1139,6 +1173,55 @@ mod tests {
             "load clears active_values on reboot"
         );
         assert_eq!(reloaded.active_kws_bundle(), (Some("bundle-7".into()), 7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_state_bounds_endpoints_match_validators() {
+        let bounds = config_state_bounds(true);
+        let ac = &bounds["acoustics"];
+        for (field, pair) in [
+            ("volume_cap", &ac["volume_cap"]),
+            ("mix_gain", &ac["mix_gain"]),
+            ("onset_threshold_dbfs", &ac["onset_threshold_dbfs"]),
+            ("mic_gain_offset_db", &ac["mic_gain_offset_db"]),
+            ("media_duck_db", &ac["media_duck_db"]),
+        ] {
+            for idx in 0..2 {
+                let mut payload = json!({
+                    "volume_cap": 0.8,
+                    "mix_gain": 1.0,
+                    "onset_threshold_dbfs": -42.0,
+                    "mic_gain_offset_db": 0.0,
+                    "media_duck_db": -12.0,
+                });
+                payload[field] = pair[idx].clone();
+                assert!(
+                    validate_acoustics(&payload).is_ok(),
+                    "advertised acoustics bound {field}[{idx}]={} must be accepted",
+                    pair[idx]
+                );
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("hm-cj-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let model_dir = dir.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("tokens.txt"), "n 1\n").unwrap();
+        let kws = &bounds["kws"];
+        for (field, pair) in [("threshold", &kws["threshold"]), ("score", &kws["score"])] {
+            for idx in 0..2 {
+                let mut payload = json!({ "keywords": "n @wake" });
+                payload[field] = pair[idx].clone();
+                assert!(
+                    validate_kws(&payload, &dir).is_ok(),
+                    "advertised kws bound {field}[{idx}]={} must be accepted",
+                    pair[idx]
+                );
+            }
+        }
+        assert!(validate_kws(&json!({ "keywords": "n @wake", "threshold": 0.0 }), &dir).is_err());
+        assert!(validate_kws(&json!({ "keywords": "n @wake", "score": 0.0 }), &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,7 +14,7 @@
 //! driven: the jack's contacts do the routing, those controls do not describe
 //! where the sound goes (RUI comment, same file).
 //!
-//! Three rules from the plan (internal note aux-jack-routing-20261115.md):
+//! Three rules from the plan (docs/d/aux-jack-routing-20261115.md):
 //! 1. the FIRST reading is applied too — a speaker plugged in before boot has
 //!    no edge, so poll-only would leave it silent on the internal amp;
 //! 2. `amp_up` re-enables the internal amp unconditionally, so the apply after

@@ -218,15 +218,10 @@ impl Role {
             "duplex": 1,
             "acoustics": 1,
         });
-        let mut bounds = serde_json::json!({
-            "audio_eq": { "max_bands": 10, "freq_hz": [20.0, 16000.0], "gain_db": [-18.0, 18.0], "q": [0.3, 8.0] },
-            "led": { "minute": [0, 1439], "brightness_pct": [0, 100], "rotation": [0, 11], "tz_offset_minutes": [-720, 840] },
-            "acoustics": { "volume_cap": [0.0, 1.0], "mix_gain": [0.05, 2.0], "onset_threshold_dbfs": [-120.0, 0.0], "mic_gain_offset_db": [-24.0, 24.0], "media_duck_db": [-60.0, 0.0] },
-        });
         if self.cfg.kws {
             block_schemas["kws"] = serde_json::json!(1);
-            bounds["kws"] = serde_json::json!({ "threshold": [0.0, 1.0], "score": [0.0, 20.0] });
         }
+        let bounds = config_journal::config_state_bounds(self.cfg.kws);
         let _ = direct_tx.send_ctrl(GatewayFrame::ConfigState {
             request_id,
             device,

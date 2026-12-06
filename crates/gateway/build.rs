@@ -56,12 +56,14 @@ fn main() {
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rustc-env=HM_FIRMWARE_BUILD={}", firmware_build());
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
-        .expect("crate dir nested two levels below the workspace root")
-        .join("speexdsp");
+        .expect("crate dir nested two levels below the workspace root");
+    let root = repo_root.join("speexdsp");
     let mut build = cc::Build::new();
+    let file_prefix_map = format!("-ffile-prefix-map={}=/src", repo_root.display());
+    let debug_prefix_map = format!("-fdebug-prefix-map={}=/src", repo_root.display());
     build
         .include(root.join("include"))
         .include(root.join("src"))
@@ -70,6 +72,8 @@ fn main() {
         .define("EXPORT", Some(""))
         .opt_level(2)
         .warnings(false)
+        .flag_if_supported(&file_prefix_map)
+        .flag_if_supported(&debug_prefix_map)
         .files(
             ["mdf.c", "fftwrap.c", "kiss_fft.c", "kiss_fftr.c"]
                 .iter()

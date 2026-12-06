@@ -25,7 +25,7 @@ echoed into the same RAM log, so per-round attribution needs no clock sync.
 Usage:
   t5_bargein_calibrate.py --group echo --rounds 6
   t5_bargein_calibrate.py --group near --rounds 6
-  t5_bargein_calibrate.py --analyze internal note evidence/t5-corr-*.tsv
+  t5_bargein_calibrate.py --analyze docs/d/evidence/t5-corr-*.tsv
 
 Constraints: voice channel only (no music), device volume <= 80%.
 """

@@ -61,6 +61,7 @@ WD_LOG="$FIXTURE/wd"
 CORE_LOG="$FIXTURE/core"
 GW_LOG="$FIXTURE/gateway"
 MEMINFO_FILE="$FIXTURE/meminfo"
+NTPD_BIN="$FIXTURE/no-ntpd"
 start_native_services() { echo "native $*" >> "$FIXTURE/services"; }
 stop_runtime() { echo "stop $*" >> "$FIXTURE/services"; }
 stop_core() { echo "stop hm-core" >> "$FIXTURE/services"; }
@@ -776,6 +777,40 @@ wait
             )
             self.assertEqual(conflict.returncode, 2, f"{flag} must conflict with --standalone-asr")
             self.assertIn("--standalone-asr", conflict.stderr)
+
+    def test_ensure_ntpd_starts_once_and_respects_custom_peers(self):
+        ntpd_stub = self.root / "ntpd"
+        ntpd_stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FIXTURE/ntpd-starts"\ntouch "$FIXTURE/ntpd-live"\n')
+        ntpd_stub.chmod(0o755)
+        result = self.run_shell("""
+NTPD_BIN="$FIXTURE/ntpd"
+pidof() {
+    case "$1" in
+        mipns-xiaomi) [ -f "$FIXTURE/pns-live" ] ;;
+        ntpd) [ -f "$FIXTURE/ntpd-live" ] ;;
+        *) return 1 ;;
+    esac
+}
+supervise_tick
+supervise_tick
+rm -f "$FIXTURE/ntpd-live"
+printf '# comment should be ignored\n192.0.2.10\nbad;cmd\n*\nntp.example.org # inline comment\n' > "$HM_FLASH_DIR/ntp.peers"
+supervise_tick
+rm -f "$FIXTURE/ntpd-live"
+printf '# only invalid or comments\nbad;cmd\n' > "$HM_FLASH_DIR/ntp.peers"
+supervise_tick
+wait
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = (self.root / "ntpd-starts").read_text().splitlines()
+        self.assertEqual(
+            lines,
+            [
+                "-p ntp.aliyun.com -p ntp.tencent.com -p pool.ntp.org",
+                "-p 192.0.2.10 -p ntp.example.org",
+                "-p ntp.aliyun.com -p ntp.tencent.com -p pool.ntp.org",
+            ],
+        )
 
 
 if __name__ == "__main__":

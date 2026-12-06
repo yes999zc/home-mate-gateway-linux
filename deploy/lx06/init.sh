@@ -19,6 +19,8 @@ GW_LOG=/tmp/hm-gateway.log
 WD_LOG=/tmp/hm-watchdog.log
 INIT_D_DIR=/etc/init.d
 SHUT_LED_BIN=/bin/shut_led
+NTPD_BIN=/usr/sbin/ntpd
+HM_NTP_PEERS="ntp.aliyun.com ntp.tencent.com pool.ntp.org"
 MEMINFO_FILE=/proc/meminfo
 HM_THIN_MEM_KB=180000
 HM_FLASH_MIN_FREE_KB=64
@@ -117,6 +119,45 @@ prepare_native_journal() {
 
 pns_service() {
     /etc/init.d/pns "$1" >> "$WD_LOG" 2>&1
+}
+
+# Stock LX06 ROM runs one-shot `htpdate` only on Wi-Fi connect and leaves no
+# persistent NTP daemon running, causing ~1s+ drift over multi-day uptimes and
+# distorting multi-room wake arbitration. Start BusyBox `ntpd` once (daemon
+# mode) and lightly supervise it on subsequent ticks.
+ensure_ntpd() {
+    [ -x "$NTPD_BIN" ] || return 0
+    if pidof ntpd >/dev/null 2>&1; then
+        return 0
+    fi
+    peers="$HM_NTP_PEERS"
+    if [ -s "$HM_FLASH_DIR/ntp.peers" ]; then
+        custom=$(sed 's/#.*//' "$HM_FLASH_DIR/ntp.peers" | tr '\r\n' '  ')
+        [ -z "$(printf '%s' "$custom" | tr -d ' \t')" ] || peers="$custom"
+    fi
+    old_opts=$-
+    set -f
+    set --
+    for peer in $peers; do
+        case "$peer" in
+            ''|*[!A-Za-z0-9._:-]*) continue ;;
+            *) set -- "$@" -p "$peer" ;;
+        esac
+    done
+    if [ $# -eq 0 ] && [ "$peers" != "$HM_NTP_PEERS" ]; then
+        for peer in $HM_NTP_PEERS; do
+            case "$peer" in
+                ''|*[!A-Za-z0-9._:-]*) continue ;;
+                *) set -- "$@" -p "$peer" ;;
+            esac
+        done
+    fi
+    case "$old_opts" in
+        *f*) ;;
+        *) set +f ;;
+    esac
+    [ $# -gt 0 ] || return 0
+    "$NTPD_BIN" "$@" >> "$WD_LOG" 2>&1 || true
 }
 
 restore_native_wake() {
@@ -479,6 +520,7 @@ supervise_tick() {
     fi
 
     prepare_native_journal || true
+    ensure_ntpd || true
     if ! runtime_pid hm-gateway firmware >/dev/null; then
         restore_native_wake || return 1
     fi

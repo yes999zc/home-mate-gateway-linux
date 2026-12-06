@@ -94,6 +94,8 @@ if [[ "$THIN_MODE" -eq 1 ]]; then
         exit 1
     fi
 
+    python3 -I "$HERE/tools/check_binary_leaks.py" "$GW_BIN" --workspace-root "$HERE"
+
     mkdir -p "$OUT_DIR"
 
     echo "=== [2/2] Packing 128 MB thin gateway bundle: $OUT_DIR/hm-lx06-thin.tar.xz ==="
@@ -158,21 +160,22 @@ fi
 
 if [[ -z "${CORE_REPO:-}" ]]; then
     for cand in "$HERE/../home-mate" "$HERE/../home mate b"; do
-        if [[ -d "$cand" ]]; then
+        if [[ -f "$cand/tools/build_core.sh" && -f "$cand/crates/hm-core/Cargo.toml" ]]; then
             CORE_REPO="$(cd "$cand" && pwd)"
             break
         fi
     done
 fi
 if [[ -z "${CORE_REPO:-}" || ! -d "$CORE_REPO" ]]; then
-    echo "pack_lx06_bundle: home-mate core repo not found (checked ../home-mate; set CORE_REPO=/path/to/home-mate)" >&2
+    echo "pack_lx06_bundle: home-mate core repo not found (checked ../home-mate, ../home mate b; set CORE_REPO=/path/to/home-mate)" >&2
     exit 1
 fi
 if [[ -z "${VAD_MODEL:-}" ]]; then
     for cand in \
         "$CORE_REPO/models/silero_vad.onnx" \
         "$HERE/models/silero_vad.onnx" \
-        "$HOME/.home-mate/models/silero_vad.onnx"; do
+        "$HOME/.home-mate/models/silero_vad.onnx" \
+        "$HOME/.home-mate/kws-build/bundle/model/silero_vad.onnx"; do
         if [[ -s "$cand" ]]; then
             VAD_MODEL="$cand"
             break
@@ -250,6 +253,9 @@ for f in "${REQUIRED_INPUTS[@]}"; do
         exit 1
     fi
 done
+
+python3 -I "$HERE/tools/check_binary_leaks.py" "$GW_BIN" --workspace-root "$HERE"
+python3 -I "$HERE/tools/check_binary_leaks.py" "$CORE_BIN" --workspace-root "$CORE_REPO"
 
 mkdir -p "$OUT_DIR"
 
