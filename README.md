@@ -34,10 +34,10 @@ This repository is the **Linux Embedded Multi-Board Hardware Gateway** in the un
 
 | Repository | Latest | Role | Connection |
 | :--- | :--- | :--- | :--- |
-| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.6.2`](https://github.com/yes999zc/home-mate/releases/tag/v0.6.2) | Sovereign Edge Brain (`hm-core`, full & `--slim` builds) + Vue 3 Web Console + `DisplayImage` API + Master Brain Agent delegation + Docker/NAS | Listens on Northbound v2 TCP `:8932` (loopback on device, or private LAN in Docker/NAS mode) |
-| **`yes999zc/home-mate-gateway-linux`** *(this repo)* | [`v0.3.1`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.1) | Unified Linux multi-board hardware voice gateway (Echo Dot 2 & Xiaomi LX06) | Owns ALSA capture/playback, multi-mic SpeexDSP AEC, dual-output STFT-ERB RES, local KWS sidecar (`wake_dur_ms` oneshot + local exit), LED rings, buttons, and non-invasive supervisors |
-| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.1.2`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.1.2) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" paper-and-ink full-duplex S2S + `DisplayImage`, CubeBox 1.54", Headless) | Auto-discovers Core over UDP `:8933` and connects to TCP `:8932` |
-| **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.6.2`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.2) | Universal adaptive Android APK client & voice gateway (with **Xiao Rui Desktop Pet** & **zero-compile Phicomm R1 Installer**) | Connects smart displays, 4-inch 86 wall panels, tablets, phones & Phicomm R1 over LAN/Tailscale |
+| **[`yes999zc/home-mate`](https://github.com/yes999zc/home-mate)** | [`v0.7.0`](https://github.com/yes999zc/home-mate/releases/tag/v0.7.0) | Sovereign Edge Brain (`hm-core`, full & `--slim` builds) + Vue 3 Web Console + `DisplayImage` API + Master Brain Agent delegation + Docker/NAS | Listens on Northbound v2 TCP `:8932` (loopback on device, or private LAN in Docker/NAS mode) |
+| **`yes999zc/home-mate-gateway-linux`** *(this repo)* | [`v0.3.2`](https://github.com/yes999zc/home-mate-gateway-linux/releases/tag/v0.3.2) | Unified Linux multi-board hardware voice gateway (Echo Dot 2 & Xiaomi LX06) | Owns ALSA capture/playback, multi-mic SpeexDSP AEC, dual-output STFT-ERB RES, local KWS sidecar (`wake_dur_ms` oneshot + local exit), LED rings, buttons, and non-invasive supervisors |
+| **[`yes999zc/home-mate-gateway-esp32`](https://github.com/yes999zc/home-mate-gateway-esp32)** | [`v0.2.0`](https://github.com/yes999zc/home-mate-gateway-esp32/releases/tag/v0.2.0) | Clean ESP-IDF 6.1 multi-board ESP32-S3 gateway (CHD 3.5" paper-and-ink full-duplex S2S + `DisplayImage`, CubeBox 1.54", Headless) | Auto-discovers Core over UDP `:8933` and connects to TCP `:8932` |
+| **[`yes999zc/home-mate-gateway-android`](https://github.com/yes999zc/home-mate-gateway-android)** | [`v2.6.3`](https://github.com/yes999zc/home-mate-gateway-android/releases/tag/v2.6.3) | Universal adaptive Android APK client & voice gateway (with **Xiao Rui Desktop Pet** & **zero-compile Phicomm R1 Installer**) | Connects smart displays, 4-inch 86 wall panels, tablets, phones & Phicomm R1 over LAN/Tailscale |
 
 **Strict Hardware & Acoustic Isolation**:
 - `hm-core` never embeds board drivers; Linux speakers live behind the `Hardware` trait, `DeviceProfile`, and Cargo board feature flags (`board-dot2`, `board-lx06`) with zero cross-board binary bloat.
@@ -121,13 +121,13 @@ Runs only `hm-gateway` on the speaker (skipping `hm-core` and `hm-kws`), paired 
 
 ```bash
 # 1. Start standard FULL Docker hm-core on your NAS/server (HM_GATEWAY_ALLOW_LAN=1; pair token at :8930)
-git clone https://github.com/yes999zc/home-mate.git && cd home-mate && docker compose up -d
+git clone https://github.com/yes999zc/home-mate.git && cd home-mate && mkdir -p ./data && sudo chown -R 1000:1001 ./data && docker compose up -d
 
-# 2. Download prebuilt v0.3.1 thin assets (macOS/Linux; use WSL or Git Bash on Windows) & install
+# 2. Download prebuilt v0.3.2 thin assets (macOS/Linux; use WSL or Git Bash on Windows) & install
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-lx06-thin.tar.xz hm-lx06-thin.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.2/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-lx06-thin|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -144,11 +144,11 @@ chmod +x build/lx06/init.sh build/lx06/unxz
 Kept strictly for experimentation when no NAS/server is available: skips local `hm-kws` and runs **`hm-core --slim` (`HM_VOICE_EVENTS=0`) + `hm-gateway` + `:8930` Web Console** on the speaker (needs `>= 5.5 MiB` free on `/data`). Because `/tmp` is RAM-backed and stock XiaoAi leaves only ~51 MiB available, real 128 MB units frequently suffer memory pressure, high load, and poor wake reliability — **do not expect smooth daily operation**:
 
 ```bash
-# 1. Download prebuilt v0.3.1 main bundle (or build via ./tools/pack_lx06_bundle.sh --standalone-asr)
+# 1. Download prebuilt v0.3.2 main bundle (or build via ./tools/pack_lx06_bundle.sh --standalone-asr)
 git clone https://github.com/yes999zc/home-mate-gateway-linux.git && cd home-mate-gateway-linux
 mkdir -p build/lx06
 for f in hm-bundle.tar.xz hm-bundle.sha256 init.sh unxz SHA256SUMS.txt; do
-  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.1/$f" -o "build/lx06/$f"
+  curl -fL "https://github.com/yes999zc/home-mate-gateway-linux/releases/download/v0.3.2/$f" -o "build/lx06/$f"
 done
 (cd build/lx06 && grep -E 'hm-bundle|init\.sh|unxz' SHA256SUMS.txt | shasum -a 256 -c -)
 chmod +x build/lx06/init.sh build/lx06/unxz
@@ -181,21 +181,21 @@ Follow these strict safety and architecture rules:
      b) Verify `hm-core`, `hm-gateway`, and `hm-kws` are running, `http://192.168.1.10:8930` loads HTTP 200, and `/api/v0/mode` shows LX06 KWS `0.20 / 2.50`.
    - If MemTotal < 180000 kB (128 MB batch):
      * [Preferred w/ NAS -> Option 3A Thin Gateway]:
-       a) Deploy standard FULL Docker `hm-core` from `https://github.com/yes999zc/home-mate` on 192.168.1.50 (`docker compose up -d`, `HM_GATEWAY_ALLOW_LAN=1`, paired admin token). NEVER use `--slim` on the NAS!
-       b) Download prebuilt `hm-lx06-thin.tar.xz`, `hm-lx06-thin.sha256`, `init.sh`, and `unxz` from `yes999zc/home-mate-gateway-linux` Release `v0.3.1+` into `build/lx06/` (no Rust build needed), and install with `./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.10 --core-addr 192.168.1.50:8932 --core-token "<TOKEN>"`.
+       a) Deploy standard FULL Docker `hm-core` from `https://github.com/yes999zc/home-mate` on 192.168.1.50 (`mkdir -p ./data && sudo chown -R 1000:1001 ./data && docker compose up -d`, `HM_GATEWAY_ALLOW_LAN=1`, paired admin token). NEVER use `--slim` on the NAS!
+       b) Download prebuilt `hm-lx06-thin.tar.xz`, `hm-lx06-thin.sha256`, `init.sh`, and `unxz` from `yes999zc/home-mate-gateway-linux` Release `v0.3.2+` into `build/lx06/` (no Rust build needed), and install with `./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.10 --core-addr 192.168.1.50:8932 --core-token "<TOKEN>"`.
        c) Verify ONLY `hm-gateway` runs on the speaker and it appears online at `http://192.168.1.50:8930`.
      * [No-NAS Trial -> Option 3B Standalone Pure-ASR]:
-       a) Confirm `/data` has >= 5.5 MiB free, download prebuilt `hm-bundle.tar.xz`, `hm-bundle.sha256`, `init.sh`, and `unxz` from Release `v0.3.1+` into `build/lx06/`, and run `./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.10`.
+       a) Confirm `/data` has >= 5.5 MiB free, download prebuilt `hm-bundle.tar.xz`, `hm-bundle.sha256`, `init.sh`, and `unxz` from Release `v0.3.2+` into `build/lx06/`, and run `./deploy/lx06/install-lx06.sh --standalone-asr --device-ip 192.168.1.10`.
        b) Verify ONLY `hm-core` (`HM_VOICE_EVENTS=0`) and `hm-gateway` (no `hm-kws`) run, `/tmp` stays < 45%, and `http://192.168.1.10:8930` returns HTTP 200.
 3. Never commit real IPs, tokens, or credentials to Git. Ask before rebooting my NAS or modifying unrelated services.
 ```
 
 ### Prompt B — Known 128 MB `LX06` (Zero-Compile Release Install: Thin Gateway OR No-NAS Standalone Pure-ASR)
 ```text
-My Xiaomi AI Speaker Pro (LX06) at 192.168.1.10 is the 128 MB RAM batch (MemTotal ~118 MB, /tmp ~59 MB). Download prebuilt Release `v0.3.1+` assets from `yes999zc/home-mate-gateway-linux` (no Rust toolchain needed) and set up whichever matches my environment (NEVER touch stock SquashFS `mtd4`/`mtd5`):
+My Xiaomi AI Speaker Pro (LX06) at 192.168.1.10 is the 128 MB RAM batch (MemTotal ~118 MB, /tmp ~59 MB). Download prebuilt Release `v0.3.2+` assets from `yes999zc/home-mate-gateway-linux` (no Rust toolchain needed) and set up whichever matches my environment (NEVER touch stock SquashFS `mtd4`/`mtd5`):
 
 - Option 1 (I have a LAN NAS/server at 192.168.1.50 — Recommended):
-  1. Deploy `yes999zc/home-mate` standard FULL Docker `hm-core` on 192.168.1.50 (`docker compose up -d`, NOT `--slim`, `HM_GATEWAY_ALLOW_LAN=1`, ports 8930/8932/8933-udp) and pair an admin token.
+  1. Deploy `yes999zc/home-mate` standard FULL Docker `hm-core` on 192.168.1.50 (`mkdir -p ./data && sudo chown -R 1000:1001 ./data && docker compose up -d`, NOT `--slim`, `HM_GATEWAY_ALLOW_LAN=1`, ports 8930/8932/8933-udp) and pair an admin token.
   2. Download `hm-lx06-thin.tar.xz`, `hm-lx06-thin.sha256`, `init.sh`, and `unxz` into `build/lx06/` and verify SHA-256.
   3. Run `./deploy/lx06/install-lx06.sh --thin --device-ip 192.168.1.10 --core-addr 192.168.1.50:8932 --device-id lx06-room1 --core-token "<TOKEN>"`.
   4. Verify `/tmp/hm-gateway.log` handshake succeeds and the speaker appears online at `http://192.168.1.50:8930`.

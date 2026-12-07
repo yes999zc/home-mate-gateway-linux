@@ -17,6 +17,7 @@ NATIVE_LOG_DIR=/tmp/mico_aivs_lab
 CORE_LOG=/tmp/hm-core.log
 GW_LOG=/tmp/hm-gateway.log
 WD_LOG=/tmp/hm-watchdog.log
+LOG_MAX_BYTES=2097152
 INIT_D_DIR=/etc/init.d
 SHUT_LED_BIN=/bin/shut_led
 NTPD_BIN=/usr/sbin/ntpd
@@ -633,13 +634,29 @@ supervise_tick() {
     fi
 }
 
+truncate_oversized_logs() {
+    max_bytes=${LOG_MAX_BYTES:-2097152}
+    for log_file in "${CORE_LOG:-}" "${GW_LOG:-}" "${WD_LOG:-}"; do
+        [ -n "$log_file" ] && [ -f "$log_file" ] || continue
+        log_bytes=$(wc -c < "$log_file" 2>/dev/null | tr -d ' \t\r\n' || true)
+        case "$log_bytes" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ "$log_bytes" -gt "$max_bytes" ]; then
+            : > "$log_file" 2>/dev/null || true
+        fi
+    done
+}
+
 run_supervisor() {
     sleep 5
     init_state_if_needed
     last_mode=""
     while true; do
         supervise_tick
-        # Keep runtime logs and loopback dumps from crowding the RAM-backed KWS and main bundles.
+        # Enforce 2 MiB per-log hard cap regardless of /tmp tmpfs size (e.g. 128 MB units),
+        # and keep the 85% tmpfs fallback for logs, voice events, and loopback dumps.
+        truncate_oversized_logs
         use=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
         if [ "${use:-0}" -ge 85 ]; then
             : > "$CORE_LOG"

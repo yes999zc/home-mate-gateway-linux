@@ -1267,6 +1267,256 @@ wait
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("binary leak scan detected", bad.stderr)
 
+    def test_truncate_oversized_logs_caps_at_2mib_and_handles_missing_or_empty(self):
+        cap = 2 * 1024 * 1024  # 2097152 bytes (2 MiB)
+        # Missing log files must not fail under sh -eu.
+        r_missing = self.run_shell("truncate_oversized_logs")
+        self.assertEqual(r_missing.returncode, 0, r_missing.stderr)
+
+        core_log = self.root / "core"
+        gw_log = self.root / "gateway"
+        wd_log = self.root / "wd"
+        core_log.write_bytes(b"a" * cap)        # exact 2 MiB boundary -> keep
+        gw_log.write_bytes(b"b" * (cap + 1))    # 1 byte over 2 MiB -> truncate
+        wd_log.write_bytes(b"")                 # empty -> keep
+
+        r = self.run_shell("truncate_oversized_logs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(core_log.stat().st_size, cap)
+        self.assertEqual(gw_log.stat().st_size, 0)
+        self.assertEqual(wd_log.stat().st_size, 0)
+
+        # Files strictly under 2 MiB are also preserved.
+        wd_log.write_bytes(b"small log\n")
+        r2 = self.run_shell("truncate_oversized_logs")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(wd_log.read_bytes(), b"small log\n")
+
+    def test_run_supervisor_truncates_logs_over_2mib_even_below_85_percent_tmpfs(self):
+        cap = 2 * 1024 * 1024
+        core_log = self.root / "core"
+        gw_log = self.root / "gateway"
+        wd_log = self.root / "wd"
+
+        core_log.write_bytes(b"c" * (cap + 512))
+        gw_log.write_bytes(b"g" * cap)
+        wd_log.write_bytes(b"watchdog ok\n")
+
+        r_below = self.run_shell("""
+init_state_if_needed() { :; }
+supervise_tick() { :; }
+df() {
+    echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+    echo "tmpfs 60416 12083 48333 20% /tmp"
+}
+sleep() {
+    if [ "$1" = 1 ]; then
+        exit 0
+    fi
+}
+( run_supervisor )
+""")
+        self.assertEqual(r_below.returncode, 0, r_below.stderr)
+        self.assertEqual(core_log.stat().st_size, 0)
+        self.assertEqual(gw_log.stat().st_size, cap)
+        self.assertEqual(wd_log.read_bytes(), b"watchdog ok\n")
+
+        # Existing >=85% tmpfs fallback must still clear smaller logs.
+        core_log.write_bytes(b"small core\n")
+        gw_log.write_bytes(b"small gw\n")
+        r_high = self.run_shell("""
+init_state_if_needed() { :; }
+supervise_tick() { :; }
+df() {
+    echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+    echo "tmpfs 60416 51354 9062 85% /tmp"
+}
+sleep() {
+    if [ "$1" = 1 ]; then
+        exit 0
+    fi
+}
+( run_supervisor )
+""")
+        self.assertEqual(r_high.returncode, 0, r_high.stderr)
+        self.assertEqual(core_log.stat().st_size, 0)
+        self.assertEqual(gw_log.stat().st_size, 0)
+        self.assertEqual(wd_log.stat().st_size, 0)
+
+    def test_install_lx06_mirror_prefix_without_release_hints_release_flag_on_latest_failure(self):
+        installer = SUPERVISOR.parent / "install-lx06.sh"
+        fake_bin = self.root / "fake-bin-mirror-hint"
+        fake_bin.mkdir(parents=True)
+        curl_stub = fake_bin / "curl"
+        curl_stub.write_text("#!/bin/sh\nexit 22\n")
+        curl_stub.chmod(0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env.pop("HM_LX06_RELEASE_BASE_URL", None)
+        res = subprocess.run(
+            [
+                "sh",
+                str(installer),
+                "--device-ip",
+                "192.0.2.42",
+                "--bundle-dir",
+                str(self.root / "dl-hint"),
+                "--mirror-prefix",
+                "https://mirror.example/",
+            ],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--mirror-prefix", res.stderr)
+        self.assertIn("--release vX.Y.Z", res.stderr)
+
+    def test_install_lx06_probe_remote_kws_url_falls_back_to_get_range_when_head_405(self):
+        import http.server
+        import threading
+
+        installer = SUPERVISOR.parent / "install-lx06.sh"
+        bundle_dir = self.root / "probe-bundle"
+        self._populate_mock_release(bundle_dir)
+        fake_bin = self.root / "fake-bin-probe"
+        remote_root = self.root / "remote-probe"
+        log_file = self.root / "ssh-probe.log"
+        self._make_fake_ssh_scp_bin(fake_bin, log_file, remote_root)
+
+        # Override ssh stub so probe_remote_kws_url executes the real curl commands
+        # against our local HTTP server instead of short-circuiting.
+        (fake_bin / "ssh").write_text(
+            "#!/bin/sh\n"
+            'target="$1"; shift\n'
+            f'printf "ssh %s :: %s\\n" "$target" "$*" >> "{log_file}"\n'
+            'case "$*" in\n'
+            '  *"cat > /data/hm/kws.url"*) cat > "' + str(remote_root / "kws.url") + '" ;;\n'
+            '  "sh -s")\n'
+            f'    PATH="{remote_root / "bin"}:$PATH" sh -s\n'
+            '    exit $?\n'
+            '    ;;\n'
+            '  *"curl -fsSI"*)\n'
+            f'    script=$(printf "%s" "$*" | sed "s|/data/hm/kws.url|{remote_root / "kws.url"}|g")\n'
+            '    sh -c "$script"\n'
+            '    exit $?\n'
+            '    ;;\n'
+            'esac\n'
+            "exit 0\n"
+        )
+        (fake_bin / "ssh").chmod(0o755)
+
+        seen_requests = []
+        state = {"get_status": 206}
+
+        class ProbeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                seen_requests.append(("HEAD", self.path, None))
+                self.send_response(405)
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                seen_requests.append(("GET", self.path, rng))
+                if state["get_status"] == 206:
+                    self.send_response(206)
+                    self.send_header("Content-Range", "bytes 0-0/10")
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                else:
+                    self.send_response(state["get_status"])
+                    self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            kws_url = f"http://127.0.0.1:{port}/hm-kws-lx06.tar.xz"
+
+            res_ok = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(bundle_dir),
+                    "--no-download",
+                    "--no-prewarm-kws",
+                    "--kws-url",
+                    kws_url,
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertNotIn("could not reach kws.url", res_ok.stderr)
+            self.assertIn(("HEAD", "/hm-kws-lx06.tar.xz", None), seen_requests)
+            self.assertIn(("GET", "/hm-kws-lx06.tar.xz", "bytes=0-0"), seen_requests)
+
+            seen_requests.clear()
+            state["get_status"] = 403
+            res_warn = subprocess.run(
+                [
+                    "sh",
+                    str(installer),
+                    "--device-ip",
+                    "192.0.2.42",
+                    "--bundle-dir",
+                    str(bundle_dir),
+                    "--no-download",
+                    "--no-prewarm-kws",
+                    "--kws-url",
+                    kws_url,
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(res_warn.returncode, 0, res_warn.stderr)
+            self.assertIn("could not reach kws.url directly", res_warn.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_pack_lx06_bundle_main_path_honors_external_kws_bin(self):
+        repo_root = SUPERVISOR.parent.parent.parent
+        pack_script = repo_root / "tools" / "pack_lx06_bundle.sh"
+
+        fake_core = self.root / "fake-core"
+        (fake_core / "tools").mkdir(parents=True)
+        (fake_core / "crates" / "hm-core").mkdir(parents=True)
+        (fake_core / "tools" / "build_core.sh").write_text("#!/bin/sh\n")
+        (fake_core / "crates" / "hm-core" / "Cargo.toml").write_text("[package]\nname='hm-core'\n")
+
+        external_kws = self.root / "custom-kws-dir" / "custom-hm-kws"
+        env = dict(os.environ)
+        env["CORE_REPO"] = str(fake_core)
+        env["VAD_MODEL"] = str(self.root / "fake-vad.onnx")
+        env["KWS_BIN"] = str(external_kws)
+
+        res = subprocess.run(
+            ["bash", str(pack_script), "--skip-build"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(str(external_kws), res.stderr + res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

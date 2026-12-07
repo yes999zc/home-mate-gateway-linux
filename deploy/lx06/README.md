@@ -45,7 +45,7 @@ After boot, verify `devices[].mic.vad.endpoint.kind` is `gateway_vad` through `/
 
 ### Prerequisite: Full Docker `hm-core` on a LAN NAS / Server
 
-Thin Mode does **not** run `hm-core` or `hm-kws` on the speaker. You must run the **standard FULL Docker `hm-core`** image from [`yes999zc/home-mate`](https://github.com/yes999zc/home-mate) (`docker compose up -d --build`, `HM_GATEWAY_ALLOW_LAN=1`) on an always-on LAN NAS, server, or mini-PC. **Do NOT use the `--slim` Core build on your NAS/server** — the host has plenty of RAM/disk and supports in-process Silero VAD directly (place optional `./data/models/silero_vad.onnx`, otherwise Energy VAD fallback is used).
+Thin Mode does **not** run `hm-core` or `hm-kws` on the speaker. You must run the **standard FULL Docker `hm-core`** image from [`yes999zc/home-mate`](https://github.com/yes999zc/home-mate) (`mkdir -p ./data && sudo chown -R 1000:1001 ./data && docker compose up -d --build`, `HM_GATEWAY_ALLOW_LAN=1`) on an always-on LAN NAS, server, or mini-PC. **Do NOT use the `--slim` Core build on your NAS/server** — the host has plenty of RAM/disk and supports in-process Silero VAD directly (place optional `./data/models/silero_vad.onnx`, otherwise Energy VAD fallback is used).
 
 ### Packaging & Installation (128 MB Thin Mode)
 
@@ -78,7 +78,7 @@ Configuration files under `/data/hm` in Thin Mode:
 For 128 MB LX06 owners without a LAN NAS/server, Standalone Pure-ASR skips local `hm-kws` (~50–68 MiB savings) and runs `hm-core --slim` + `hm-gateway` + `:8930` Web Console directly on the speaker (~26–31 MiB net RAM, leaving ~22–30 MiB free headroom):
 
 ```sh
-# Download prebuilt v0.0.54+ hm-bundle.tar.xz, hm-bundle.sha256, init.sh, unxz into build/lx06/
+# Download prebuilt v0.3.2+ hm-bundle.tar.xz, hm-bundle.sha256, init.sh, unxz into build/lx06/
 # (or build locally via `./tools/pack_lx06_bundle.sh --standalone-asr`), then install:
 ./deploy/lx06/install-lx06.sh \
   --standalone-asr \

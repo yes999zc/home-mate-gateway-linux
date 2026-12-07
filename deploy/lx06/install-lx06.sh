@@ -165,7 +165,11 @@ resolve_release_download_base() {
     if [ "$RELEASE_TAG" = "latest" ]; then
         latest_url="https://github.com/${RELEASE_REPO}/releases/latest"
         eff_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' --connect-timeout 10 --max-time 30 "$latest_url") || {
-            echo "Error: failed to resolve latest release from $latest_url (pass --release vX.Y.Z or --no-download with local artifacts)." >&2
+            if [ -n "$MIRROR_PREFIX" ]; then
+                echo "Error: --mirror-prefix was specified without --release, and resolving $latest_url directly failed (pass --release vX.Y.Z so assets download via --mirror-prefix, or --no-download with local artifacts)." >&2
+            else
+                echo "Error: failed to resolve latest release from $latest_url (pass --release vX.Y.Z or --no-download with local artifacts)." >&2
+            fi
             exit 1
         }
         tag=$(printf '%s' "$eff_url" | sed -n 's:.*/tag/\([^/?#]*\).*:\1:p')
@@ -434,7 +438,8 @@ probe_remote_kws_url() {
 command -v curl >/dev/null 2>&1 || exit 1
 [ -s /data/hm/kws.url ] || exit 1
 url=$(tr -d "\r\n" < /data/hm/kws.url)
-curl -fsSI --connect-timeout 5 --max-time 10 "$url" >/dev/null 2>&1
+curl -fsSI --connect-timeout 5 --max-time 10 "$url" >/dev/null 2>&1 ||
+    curl -fsSL --range 0-0 -o /dev/null --connect-timeout 5 --max-time 10 "$url" >/dev/null 2>&1
 '
     then
         echo "[WARN] Speaker $DEVICE_IP could not reach kws.url directly: $KWS_URL" >&2

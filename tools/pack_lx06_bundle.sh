@@ -432,7 +432,7 @@ fi
 
 CORE_BIN="$CORE_REPO/target/aarch64-unknown-linux-musl/release/hm-core"
 WEB_DIST="$CORE_REPO/web/dist"
-KWS_BIN="$HERE/kws/hm-kws"
+KWS_BIN="${KWS_BIN:-$HERE/kws/hm-kws}"
 KWS_RUN="$HERE/deploy/lx06/kws-run.sh"
 
 if [[ "$STANDALONE_ASR_MODE" -eq 0 ]]; then
